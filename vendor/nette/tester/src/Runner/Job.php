@@ -1,76 +1,76 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Tester.
  * Copyright (c) 2009 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Tester\Runner;
 
 use Tester\Helpers;
+use function count, is_array, is_resource;
+use const PHP_OS_FAMILY, PHP_VERSION_ID;
 
 
 /**
- * Single test job.
+ * Spawns an isolated PHP process for a single test and captures its output and exit code.
  */
 class Job
 {
 	public const
-		CODE_NONE = -1,
-		CODE_OK = 0,
-		CODE_SKIP = 177,
-		CODE_FAIL = 178,
-		CODE_ERROR = 255;
+		CodeNone = -1,
+		CodeOk = 0,
+		CodeSkip = 177,
+		CodeFail = 178,
+		CodeError = 255;
 
 	/** waiting time between process activity check in microseconds */
-	public const RUN_USLEEP = 10000;
-
-	public const
-		RUN_ASYNC = 1,
-		RUN_COLLECT_ERRORS = 2;
-
-	/** @var Test */
-	private $test;
-
-	/** @var PhpInterpreter */
-	private $interpreter;
+	public const RunSleep = 10000;
 
 	/** @var string[]  environment variables for test */
-	private $envVars;
+	private array $envVars;
 
 	/** @var resource|null */
 	private $proc;
 
 	/** @var resource|null */
 	private $stdout;
+	private ?string $stderrFile = null;
 
-	/** @var resource|null */
+	/** @var resource|null  stderr captured to a temporary file when no temp directory is set */
 	private $stderr;
+	private int $exitCode = self::CodeNone;
 
-	/** @var int */
-	private $exitCode = self::CODE_NONE;
-
-	/** @var string[]  output headers */
-	private $headers = [];
-
-	/** @var float|null */
-	private $duration;
+	/** @var array<string, string>  output headers */
+	private array $headers = [];
+	private float $duration = 0.0;
+	private ?float $timeout = null;
+	private ?float $terminatedAt = null;
+	private bool $killed = false;
 
 
-	public function __construct(Test $test, PhpInterpreter $interpreter, array $envVars = null)
-	{
-		if ($test->getResult() !== Test::PREPARED) {
+	/** @param ?array<string, string>  $envVars */
+	public function __construct(
+		private Test $test,
+		private PhpInterpreter $interpreter,
+		?array $envVars = null,
+	) {
+		if ($test->hasResult()) {
 			throw new \LogicException("Test '{$test->getSignature()}' already has result '{$test->getResult()}'.");
 		}
 
 		$test->stdout = '';
 		$test->stderr = '';
 
-		$this->test = $test;
-		$this->interpreter = $interpreter;
 		$this->envVars = (array) $envVars;
+	}
+
+
+	public function setTempDirectory(?string $path): void
+	{
+		$this->stderrFile = $path === null
+			? null
+			: $path . DIRECTORY_SEPARATOR . 'Job.pid-' . getmypid() . '.' . uniqid() . '.stderr';
 	}
 
 
@@ -87,57 +87,82 @@ class Job
 
 
 	/**
-	 * Runs single test.
-	 * @param  int  $flags  self::RUN_ASYNC | self::RUN_COLLECT_ERRORS
+	 * Sets the time limit in seconds after which the test process is terminated. Null means no limit.
 	 */
-	public function run(int $flags = 0): void
+	public function setTimeout(?float $timeout): void
 	{
+		$this->timeout = $timeout > 0 ? $timeout : null;
+	}
+
+
+	public function getTimeout(): ?float
+	{
+		return $this->timeout;
+	}
+
+
+	/**
+	 * Tells whether the test process has been terminated because it exceeded the time limit.
+	 */
+	public function isTimedOut(): bool
+	{
+		return $this->terminatedAt !== null;
+	}
+
+
+	/**
+	 * Runs single test.
+	 */
+	public function run(bool $async = false): void
+	{
+		$prevEnvVars = [];
 		foreach ($this->envVars as $name => $value) {
+			$prevEnvVars[$name] = getenv($name);
 			putenv("$name=$value");
 		}
 
-		$args = [];
-		foreach ($this->test->getArguments() as $value) {
-			$args[] = is_array($value)
-				? Helpers::escapeArg("--$value[0]=$value[1]")
-				: Helpers::escapeArg($value);
+		if (!$this->stderrFile) {
+			$this->stderr = tmpfile() ?: null;
 		}
 
-		$this->duration = -microtime(true);
-		$this->proc = proc_open(
-			$this->interpreter->getCommandLine()
-			. ' -d register_argc_argv=on ' . Helpers::escapeArg($this->test->getFile()) . ' ' . implode(' ', $args),
-			[
-				['pipe', 'r'],
-				['pipe', 'w'],
-				['pipe', 'w'],
-			],
-			$pipes,
-			dirname($this->test->getFile()),
-			null,
-			['bypass_shell' => true]
-		);
-
-		foreach (array_keys($this->envVars) as $name) {
-			putenv($name);
-		}
-
-		[$stdin, $this->stdout, $stderr] = $pipes;
-		fclose($stdin);
-		if ($flags & self::RUN_COLLECT_ERRORS) {
-			$this->stderr = $stderr;
-		} else {
-			fclose($stderr);
-		}
-
-		if ($flags & self::RUN_ASYNC) {
-			stream_set_blocking($this->stdout, false); // on Windows does not work with proc_open()
-			if ($this->stderr) {
-				stream_set_blocking($this->stderr, false);
+		$args = array_map(fn($arg) => is_array($arg) ? "--$arg[0]=$arg[1]" : $arg, $this->test->getArguments());
+		$this->duration = -microtime(as_float: true);
+		try {
+			$this->proc = proc_open(
+				$this->interpreter
+					->withArguments(['-d', 'register_argc_argv=on', $this->test->getFile(), ...$args])
+					->getCommand(),
+				[
+					['pipe', 'r'],
+					['pipe', 'w'],
+					$this->stderrFile ? ['file', $this->stderrFile, 'w'] : ($this->stderr ?? ['pipe', 'w']),
+				],
+				$pipes,
+				dirname($this->test->getFile()),
+			) ?: throw new \RuntimeException('Cannot start test process.');
+		} finally {
+			foreach ($prevEnvVars as $name => $value) {
+				putenv($value === false ? $name : "$name=$value");
 			}
+		}
+
+		[$stdin, $this->stdout] = $pipes;
+		fclose($stdin);
+
+		if (isset($pipes[2])) {
+			fclose($pipes[2]);
+		}
+
+		if ($async) {
+			stream_set_blocking($this->stdout, enable: false); // on Windows does not work with proc_open()
 		} else {
+			if (PHP_OS_FAMILY !== 'Windows') {
+				// prevents isRunning() from blocking on the pipe until the process exits, so the timeout can be enforced
+				stream_set_blocking($this->stdout, enable: false);
+			}
+
 			while ($this->isRunning()) {
-				usleep(self::RUN_USLEEP); // stream_select() doesn't work with proc_open()
+				usleep(self::RunSleep);
 			}
 		}
 	}
@@ -151,36 +176,88 @@ class Job
 		if (!is_resource($this->stdout)) {
 			return false;
 		}
-		$this->test->stdout .= stream_get_contents($this->stdout);
-		if ($this->stderr) {
-			$this->test->stderr .= stream_get_contents($this->stderr);
+
+		// PHP 8.5+ Windows: stream_select() works with pipes (PeekNamedPipe fix),
+		if (PHP_OS_FAMILY === 'Windows' && PHP_VERSION_ID >= 80500) {
+			$read = [$this->stdout];
+			$w = $e = [];
+			while (@stream_select($read, $w, $e, 0, 0) > 0) { // @ a signal may interrupt the call
+				$chunk = fread($this->stdout, 8192);
+				if ($chunk === false || $chunk === '') {
+					break;
+				}
+				$this->test->stdout .= $chunk;
+				$read = [$this->stdout];
+			}
+		} else {
+			// Linux/macOS: stream_get_contents() works without blocking
+			// Windows < 8.5: blocks, but is necessary to prevent deadlock when output exceeds pipe buffer (~64KB)
+			$this->test->stdout .= stream_get_contents($this->stdout);
 		}
 
+		assert($this->proc !== null);
 		$status = proc_get_status($this->proc);
 		if ($status['running']) {
+			$now = microtime(as_float: true);
+			if ($this->timeout !== null && $now + $this->duration >= $this->timeout) { // $duration holds the negative start time while running
+				if ($this->terminatedAt === null) {
+					$this->terminatedAt = $now;
+					proc_terminate($this->proc);
+				} elseif (!$this->killed && $now - $this->terminatedAt > 1) {
+					$this->killed = true;
+					proc_terminate($this->proc, 9); // SIGKILL when the process ignores the previous signal
+				}
+			}
+
 			return true;
 		}
-		$this->duration += microtime(true);
 
+		$this->duration += microtime(as_float: true);
+
+		stream_set_blocking($this->stdout, true);
+		$this->test->stdout .= stream_get_contents($this->stdout);
 		fclose($this->stdout);
-		if ($this->stderr) {
+
+		if ($this->stderrFile) {
+			$this->test->stderr .= Helpers::readFile($this->stderrFile);
+			unlink($this->stderrFile);
+		} elseif ($this->stderr) {
+			rewind($this->stderr);
+			$this->test->stderr .= stream_get_contents($this->stderr);
 			fclose($this->stderr);
 		}
+
 		$code = proc_close($this->proc);
-		$this->exitCode = $code === self::CODE_NONE
+		$this->exitCode = $code === self::CodeNone
 			? $status['exitcode']
 			: $code;
 
 		if ($this->interpreter->isCgi() && count($tmp = explode("\r\n\r\n", $this->test->stdout, 2)) >= 2) {
 			[$headers, $this->test->stdout] = $tmp;
-			foreach (explode("\r\n", $headers) as $header) {
-				$pos = strpos($header, ':');
-				if ($pos !== false) {
-					$this->headers[trim(substr($header, 0, $pos))] = trim(substr($header, $pos + 1));
+			// lines may be separated by LF alone when the interpreter prints something before the headers
+			foreach (preg_split('#\r?\n#', $headers) as $header) {
+				if (preg_match('#^([^\s:]+)\s*:(.*)#', $header, $m)) {
+					$this->headers[$m[1]] = trim($m[2]);
 				}
 			}
 		}
+
 		return false;
+	}
+
+
+	/**
+	 * Terminates the test process if it is still running and waits for it to end.
+	 * @internal
+	 */
+	public function terminate(): void
+	{
+		if ($this->proc && is_resource($this->stdout)) {
+			proc_terminate($this->proc);
+			while ($this->isRunning()) {
+				usleep(self::RunSleep);
+			}
+		}
 	}
 
 
@@ -201,7 +278,7 @@ class Job
 
 	/**
 	 * Returns output headers.
-	 * @return string[]
+	 * @return array<string, string>
 	 */
 	public function getHeaders(): array
 	{
@@ -217,5 +294,24 @@ class Job
 		return $this->duration > 0
 			? $this->duration
 			: null;
+	}
+
+
+	/**
+	 * Waits for activity on any of the running jobs.
+	 * @param  self[]  $jobs
+	 */
+	public static function waitForActivity(array $jobs): void
+	{
+		if (PHP_OS_FAMILY === 'Windows' && PHP_VERSION_ID < 80500) {
+			usleep(self::RunSleep);
+			return;
+		}
+
+		$streams = array_filter(array_map(fn($job) => $job->stdout, $jobs));
+		if ($streams) {
+			$w = $e = [];
+			@stream_select($streams, $w, $e, 0, self::RunSleep); // @ a signal may interrupt the call
+		}
 	}
 }

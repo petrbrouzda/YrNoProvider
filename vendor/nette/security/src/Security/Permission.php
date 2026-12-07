@@ -1,40 +1,35 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\Security;
 
 use Nette;
+use function is_array, is_string;
 
 
 /**
  * Access control list (ACL) functionality and privileges management.
  *
  * This solution is mostly based on Zend_Acl (c) Zend Technologies USA Inc. (https://www.zend.com), new BSD license
- *
- * @copyright  Copyright (c) 2005, 2007 Zend Technologies USA Inc.
  */
 class Permission implements Authorizator
 {
-	use Nette\SmartObject;
+	/** @var array<string, array{parents: array<string, true>, children: array<string, true>}> */
+	private array $roles = [];
 
-	/** @var array  Role storage */
-	private $roles = [];
+	/** @var array<string, array{parent: ?string, children: array<string, true>}> */
+	private array $resources = [];
 
-	/** @var array  Resource storage */
-	private $resources = [];
-
-	/** @var array  Access Control List rules; whitelist (deny everything to all) by default */
-	private $rules = [
+	/** @var array<string, mixed> Access Control List rules; whitelist (deny everything to all) by default */
+	private array $rules = [
 		'allResources' => [
 			'allRoles' => [
 				'allPrivileges' => [
-					'type' => self::DENY,
+					'type' => self::Deny,
 					'assert' => null,
 				],
 				'byPrivilege' => [],
@@ -44,10 +39,8 @@ class Permission implements Authorizator
 		'byResource' => [],
 	];
 
-	/** @var mixed */
-	private $queriedRole;
-
-	private $queriedResource;
+	private string|Role|null $queriedRole = null;
+	private string|Resource|null $queriedResource = null;
 
 
 	/********************* roles ****************d*g**/
@@ -56,14 +49,13 @@ class Permission implements Authorizator
 	/**
 	 * Adds a Role to the list. The most recently added parent
 	 * takes precedence over parents that were previously added.
-	 * @param  string|array $parents
+	 * @param  string|list<string>|null  $parents
 	 * @throws Nette\InvalidArgumentException
 	 * @throws Nette\InvalidStateException
-	 * @return static
 	 */
-	public function addRole(string $role, $parents = null)
+	public function addRole(string $role, string|array|null $parents = null): static
 	{
-		$this->checkRole($role, false);
+		$this->checkRole($role, exists: false);
 		if (isset($this->roles[$role])) {
 			throw new Nette\InvalidStateException("Role '$role' already exists in the list.");
 		}
@@ -92,11 +84,11 @@ class Permission implements Authorizator
 
 
 	/**
-	 * Returns true if the Role exists in the list.
+	 * Checks whether the Role exists in the list.
 	 */
 	public function hasRole(string $role): bool
 	{
-		$this->checkRole($role, false);
+		$this->checkRole($role, exists: false);
 		return isset($this->roles[$role]);
 	}
 
@@ -118,6 +110,7 @@ class Permission implements Authorizator
 
 	/**
 	 * Returns all Roles.
+	 * @return list<string>
 	 */
 	public function getRoles(): array
 	{
@@ -127,6 +120,7 @@ class Permission implements Authorizator
 
 	/**
 	 * Returns existing Role's parents ordered by ascending priority.
+	 * @return list<string>
 	 */
 	public function getRoleParents(string $role): array
 	{
@@ -165,9 +159,8 @@ class Permission implements Authorizator
 	 * Removes the Role from the list.
 	 *
 	 * @throws Nette\InvalidStateException
-	 * @return static
 	 */
-	public function removeRole(string $role)
+	public function removeRole(string $role): static
 	{
 		$this->checkRole($role);
 
@@ -179,22 +172,10 @@ class Permission implements Authorizator
 			unset($this->roles[$parent]['children'][$role]);
 		}
 
-		unset($this->roles[$role]);
+		unset($this->roles[$role], $this->rules['allResources']['byRole'][$role]);
 
-		foreach ($this->rules['allResources']['byRole'] as $roleCurrent => $rules) {
-			if ($role === $roleCurrent) {
-				unset($this->rules['allResources']['byRole'][$roleCurrent]);
-			}
-		}
-
-		foreach ($this->rules['byResource'] as $resourceCurrent => $visitor) {
-			if (isset($visitor['byRole'])) {
-				foreach ($visitor['byRole'] as $roleCurrent => $rules) {
-					if ($role === $roleCurrent) {
-						unset($this->rules['byResource'][$resourceCurrent]['byRole'][$roleCurrent]);
-					}
-				}
-			}
+		foreach (array_keys($this->rules['byResource']) as $resource) {
+			unset($this->rules['byResource'][$resource]['byRole'][$role]);
 		}
 
 		return $this;
@@ -203,21 +184,14 @@ class Permission implements Authorizator
 
 	/**
 	 * Removes all Roles from the list.
-	 *
-	 * @return static
 	 */
-	public function removeAllRoles()
+	public function removeAllRoles(): static
 	{
 		$this->roles = [];
+		$this->rules['allResources']['byRole'] = [];
 
-		foreach ($this->rules['allResources']['byRole'] as $roleCurrent => $rules) {
-			unset($this->rules['allResources']['byRole'][$roleCurrent]);
-		}
-
-		foreach ($this->rules['byResource'] as $resourceCurrent => $visitor) {
-			foreach ($visitor['byRole'] as $roleCurrent => $rules) {
-				unset($this->rules['byResource'][$resourceCurrent]['byRole'][$roleCurrent]);
-			}
+		foreach (array_keys($this->rules['byResource']) as $resource) {
+			$this->rules['byResource'][$resource]['byRole'] = [];
 		}
 
 		return $this;
@@ -228,15 +202,14 @@ class Permission implements Authorizator
 
 
 	/**
-	 * Adds a Resource having an identifier unique to the list.
+	 * Adds a Resource to the list.
 	 *
 	 * @throws Nette\InvalidArgumentException
 	 * @throws Nette\InvalidStateException
-	 * @return static
 	 */
-	public function addResource(string $resource, string $parent = null)
+	public function addResource(string $resource, ?string $parent = null): static
 	{
-		$this->checkResource($resource, false);
+		$this->checkResource($resource, exists: false);
 
 		if (isset($this->resources[$resource])) {
 			throw new Nette\InvalidStateException("Resource '$resource' already exists in the list.");
@@ -257,11 +230,11 @@ class Permission implements Authorizator
 
 
 	/**
-	 * Returns true if the Resource exists in the list.
+	 * Checks whether the Resource exists in the list.
 	 */
 	public function hasResource(string $resource): bool
 	{
-		$this->checkResource($resource, false);
+		$this->checkResource($resource, exists: false);
 		return isset($this->resources[$resource]);
 	}
 
@@ -283,6 +256,7 @@ class Permission implements Authorizator
 
 	/**
 	 * Returns all Resources.
+	 * @return list<string>
 	 */
 	public function getResources(): array
 	{
@@ -291,7 +265,7 @@ class Permission implements Authorizator
 
 
 	/**
-	 * Returns true if $resource inherits from $inherit. If $onlyParents is true,
+	 * Returns true if $resource inherits from $inherit. If $onlyParent is true,
 	 * then $resource must inherit directly from $inherit.
 	 *
 	 * @throws Nette\InvalidStateException
@@ -328,9 +302,8 @@ class Permission implements Authorizator
 	 * Removes a Resource and all of its children.
 	 *
 	 * @throws Nette\InvalidStateException
-	 * @return static
 	 */
-	public function removeResource(string $resource)
+	public function removeResource(string $resource): static
 	{
 		$this->checkResource($resource);
 
@@ -339,40 +312,22 @@ class Permission implements Authorizator
 			unset($this->resources[$parent]['children'][$resource]);
 		}
 
-		$removed = [$resource];
 		foreach ($this->resources[$resource]['children'] as $child => $foo) {
 			$this->removeResource($child);
-			$removed[] = $child;
 		}
 
-		foreach ($removed as $resourceRemoved) {
-			foreach ($this->rules['byResource'] as $resourceCurrent => $rules) {
-				if ($resourceRemoved === $resourceCurrent) {
-					unset($this->rules['byResource'][$resourceCurrent]);
-				}
-			}
-		}
-
-		unset($this->resources[$resource]);
+		unset($this->resources[$resource], $this->rules['byResource'][$resource]);
 		return $this;
 	}
 
 
 	/**
 	 * Removes all Resources.
-	 * @return static
 	 */
-	public function removeAllResources()
+	public function removeAllResources(): static
 	{
-		foreach ($this->resources as $resource => $foo) {
-			foreach ($this->rules['byResource'] as $resourceCurrent => $rules) {
-				if ($resource === $resourceCurrent) {
-					unset($this->rules['byResource'][$resourceCurrent]);
-				}
-			}
-		}
-
 		$this->resources = [];
+		$this->rules['byResource'] = [];
 		return $this;
 	}
 
@@ -383,19 +338,19 @@ class Permission implements Authorizator
 	/**
 	 * Allows one or more Roles access to [certain $privileges upon] the specified Resource(s).
 	 * If $assertion is provided, then it must return true in order for rule to apply.
-	 *
-	 * @param  string|string[]|null  $roles
-	 * @param  string|string[]|null  $resources
-	 * @param  string|string[]|null  $privileges
-	 * @return static
+	 * @param  string|list<string>|null  $roles
+	 * @param  string|list<string>|null  $resources
+	 * @param  string|list<string>|null  $privileges
+	 * @param  callable(self, ?string, ?string, ?string): bool  $assertion
 	 */
 	public function allow(
-		$roles = self::ALL,
-		$resources = self::ALL,
-		$privileges = self::ALL,
-		callable $assertion = null
-	) {
-		$this->setRule(true, self::ALLOW, $roles, $resources, $privileges, $assertion);
+		string|array|null $roles = self::All,
+		string|array|null $resources = self::All,
+		string|array|null $privileges = self::All,
+		?callable $assertion = null,
+	): static
+	{
+		$this->setRule(true, self::Allow, $roles, $resources, $privileges, $assertion);
 		return $this;
 	}
 
@@ -403,66 +358,77 @@ class Permission implements Authorizator
 	/**
 	 * Denies one or more Roles access to [certain $privileges upon] the specified Resource(s).
 	 * If $assertion is provided, then it must return true in order for rule to apply.
-	 *
-	 * @param  string|string[]|null  $roles
-	 * @param  string|string[]|null  $resources
-	 * @param  string|string[]|null  $privileges
-	 * @return static
+	 * @param  string|list<string>|null  $roles
+	 * @param  string|list<string>|null  $resources
+	 * @param  string|list<string>|null  $privileges
+	 * @param  callable(self, ?string, ?string, ?string): bool  $assertion
 	 */
 	public function deny(
-		$roles = self::ALL,
-		$resources = self::ALL,
-		$privileges = self::ALL,
-		callable $assertion = null
-	) {
-		$this->setRule(true, self::DENY, $roles, $resources, $privileges, $assertion);
+		string|array|null $roles = self::All,
+		string|array|null $resources = self::All,
+		string|array|null $privileges = self::All,
+		?callable $assertion = null,
+	): static
+	{
+		$this->setRule(true, self::Deny, $roles, $resources, $privileges, $assertion);
 		return $this;
 	}
 
 
 	/**
 	 * Removes "allow" permissions from the list in the context of the given Roles, Resources, and privileges.
-	 *
-	 * @param  string|string[]|null  $roles
-	 * @param  string|string[]|null  $resources
-	 * @param  string|string[]|null  $privileges
-	 * @return static
+	 * @param  string|list<string>|null  $roles
+	 * @param  string|list<string>|null  $resources
+	 * @param  string|list<string>|null  $privileges
 	 */
-	public function removeAllow($roles = self::ALL, $resources = self::ALL, $privileges = self::ALL)
+	public function removeAllow(
+		string|array|null $roles = self::All,
+		string|array|null $resources = self::All,
+		string|array|null $privileges = self::All,
+	): static
 	{
-		$this->setRule(false, self::ALLOW, $roles, $resources, $privileges);
+		$this->setRule(false, self::Allow, $roles, $resources, $privileges);
 		return $this;
 	}
 
 
 	/**
 	 * Removes "deny" restrictions from the list in the context of the given Roles, Resources, and privileges.
-	 *
-	 * @param  string|string[]|null  $roles
-	 * @param  string|string[]|null  $resources
-	 * @param  string|string[]|null  $privileges
-	 * @return static
+	 * @param  string|list<string>|null  $roles
+	 * @param  string|list<string>|null  $resources
+	 * @param  string|list<string>|null  $privileges
 	 */
-	public function removeDeny($roles = self::ALL, $resources = self::ALL, $privileges = self::ALL)
+	public function removeDeny(
+		string|array|null $roles = self::All,
+		string|array|null $resources = self::All,
+		string|array|null $privileges = self::All,
+	): static
 	{
-		$this->setRule(false, self::DENY, $roles, $resources, $privileges);
+		$this->setRule(false, self::Deny, $roles, $resources, $privileges);
 		return $this;
 	}
 
 
 	/**
 	 * Performs operations on Access Control List rules.
-	 * @param  string|string[]|null  $roles
-	 * @param  string|string[]|null  $resources
-	 * @param  string|string[]|null  $privileges
+	 * @param  string|list<string>|null  $roles
+	 * @param  string|list<string>|null  $resources
+	 * @param  string|list<string>|null  $privileges
+	 * @param  callable(self, ?string, ?string, ?string): bool  $assertion
 	 * @throws Nette\InvalidStateException
-	 * @return static
 	 */
-	protected function setRule(bool $toAdd, bool $type, $roles, $resources, $privileges, callable $assertion = null)
+	protected function setRule(
+		bool $toAdd,
+		bool $type,
+		string|array|null $roles,
+		string|array|null $resources,
+		string|array|null $privileges,
+		?callable $assertion = null,
+	): void
 	{
 		// ensure that all specified Roles exist; normalize input to array of Roles or null
-		if ($roles === self::ALL) {
-			$roles = [self::ALL];
+		if ($roles === self::All) {
+			$roles = [self::All];
 
 		} else {
 			if (!is_array($roles)) {
@@ -475,8 +441,8 @@ class Permission implements Authorizator
 		}
 
 		// ensure that all specified Resources exist; normalize input to array of Resources or null
-		if ($resources === self::ALL) {
-			$resources = [self::ALL];
+		if ($resources === self::All) {
+			$resources = [self::All];
 
 		} else {
 			if (!is_array($resources)) {
@@ -489,7 +455,7 @@ class Permission implements Authorizator
 		}
 
 		// normalize privileges to array
-		if ($privileges === self::ALL) {
+		if ($privileges === self::All) {
 			$privileges = [];
 
 		} elseif (!is_array($privileges)) {
@@ -499,8 +465,8 @@ class Permission implements Authorizator
 		if ($toAdd) { // add to the rules
 			foreach ($resources as $resource) {
 				foreach ($roles as $role) {
-					$rules = &$this->getRules($resource, $role, true);
-					if (count($privileges) === 0) {
+					$rules = &$this->getRules($resource, $role, create: true);
+					if ($privileges === []) {
 						$rules['allPrivileges']['type'] = $type;
 						$rules['allPrivileges']['assert'] = $assertion;
 						if (!isset($rules['byPrivilege'])) {
@@ -514,7 +480,6 @@ class Permission implements Authorizator
 					}
 				}
 			}
-
 		} else { // remove from the rules
 			foreach ($resources as $resource) {
 				foreach ($roles as $role) {
@@ -522,26 +487,29 @@ class Permission implements Authorizator
 					if ($rules === null) {
 						continue;
 					}
-					if (count($privileges) === 0) {
-						if ($resource === self::ALL && $role === self::ALL) {
+
+					if ($privileges === []) {
+						if ($resource === self::All && $role === self::All) {
 							if ($type === $rules['allPrivileges']['type']) {
 								$rules = [
 									'allPrivileges' => [
-										'type' => self::DENY,
+										'type' => self::Deny,
 										'assert' => null,
 									],
 									'byPrivilege' => [],
 								];
 							}
+
 							continue;
 						}
+
 						if ($type === $rules['allPrivileges']['type']) {
 							unset($rules['allPrivileges']);
 						}
 					} else {
 						foreach ($privileges as $privilege) {
-							if (isset($rules['byPrivilege'][$privilege]) &&
-								$type === $rules['byPrivilege'][$privilege]['type']
+							if (isset($rules['byPrivilege'][$privilege])
+								&& $type === $rules['byPrivilege'][$privilege]['type']
 							) {
 								unset($rules['byPrivilege'][$privilege]);
 							}
@@ -550,7 +518,6 @@ class Permission implements Authorizator
 				}
 			}
 		}
-		return $this;
 	}
 
 
@@ -565,78 +532,90 @@ class Permission implements Authorizator
 	 * and its respective parents are checked similarly before the lower-priority parents of
 	 * the Role are checked.
 	 *
-	 * @param  string|Role|null  $role
-	 * @param  string|Nette\Security\Resource|null  $resource
-	 * @param  string|null  $privilege
 	 * @throws Nette\InvalidStateException
 	 */
-	public function isAllowed($role = self::ALL, $resource = self::ALL, $privilege = self::ALL): bool
+	public function isAllowed(
+		string|Role|null $role = self::All,
+		string|Resource|null $resource = self::All,
+		?string $privilege = self::All,
+	): bool
 	{
-		$this->queriedRole = $role;
-		if ($role !== self::ALL) {
-			if ($role instanceof Role) {
-				$role = $role->getRoleId();
-			}
-			$this->checkRole($role);
-		}
+		$prevQueriedRole = $this->queriedRole;
+		$prevQueriedResource = $this->queriedResource;
 
-		$this->queriedResource = $resource;
-		if ($resource !== self::ALL) {
-			if ($resource instanceof Resource) {
-				$resource = $resource->getResourceId();
-			}
-			$this->checkResource($resource);
-		}
+		try {
+			$this->queriedRole = $role;
+			if ($role !== self::All) {
+				if ($role instanceof Role) {
+					$role = $role->getRoleId();
+				}
 
-		do {
-			// depth-first search on $role if it is not 'allRoles' pseudo-parent
-			if (
-				$role !== null
-				&& ($result = $this->searchRolePrivileges($privilege === self::ALL, $role, $resource, $privilege)) !== null
-			) {
-				break;
+				$this->checkRole($role);
 			}
 
-			if ($privilege === self::ALL) {
-				if ($rules = $this->getRules($resource, self::ALL)) { // look for rule on 'allRoles' psuedo-parent
-					foreach ($rules['byPrivilege'] as $privilege => $rule) {
-						if (($result = $this->getRuleType($resource, null, $privilege)) === self::DENY) {
-							break 2;
+			$this->queriedResource = $resource;
+			if ($resource !== self::All) {
+				if ($resource instanceof Resource) {
+					$resource = $resource->getResourceId();
+				}
+
+				$this->checkResource($resource);
+			}
+
+			do {
+				// depth-first search on $role if it is not 'allRoles' pseudo-parent
+				if (
+					$role !== null
+					&& ($result = $this->searchRolePrivileges($privilege === self::All, $role, $resource, $privilege)) !== null
+				) {
+					break;
+				}
+
+				if ($privilege === self::All) {
+					if ($rules = $this->getRules($resource, self::All)) { // look for rule on 'allRoles' psuedo-parent
+						foreach ($rules['byPrivilege'] as $privilege2 => $rule) {
+							if (($result = $this->getRuleType($resource, null, $privilege2)) === self::Deny) {
+								break 2;
+							}
+						}
+
+						if (($result = $this->getRuleType($resource, null, null)) !== null) {
+							break;
 						}
 					}
-					if (($result = $this->getRuleType($resource, null, null)) !== null) {
-						break;
-					}
+				} elseif (($result = $this->getRuleType($resource, null, $privilege)) !== null) { // look for rule on 'allRoles' pseudo-parent
+					break;
+				} elseif (($result = $this->getRuleType($resource, null, null)) !== null) {
+					break;
 				}
-			} elseif (($result = $this->getRuleType($resource, null, $privilege)) !== null) { // look for rule on 'allRoles' pseudo-parent
-				break;
-			} elseif (($result = $this->getRuleType($resource, null, null)) !== null) {
-				break;
-			}
 
-			$resource = $this->resources[$resource]['parent']; // try next Resource
-		} while (true);
+				assert(is_string($resource));
+				$resource = $this->resources[$resource]['parent']; // try next Resource
+			} while (true);
 
-		$this->queriedRole = $this->queriedResource = null;
-		return $result ?? false;
+			return $result;
+
+		} finally {
+			// restores previous values to keep the method re-entrant (assertions may call isAllowed() again)
+			$this->queriedRole = $prevQueriedRole;
+			$this->queriedResource = $prevQueriedResource;
+		}
 	}
 
 
 	/**
-	 * Returns real currently queried Role. Use by assertion.
-	 * @return mixed
+	 * Returns the role currently being queried. Used by assertion callbacks.
 	 */
-	public function getQueriedRole()
+	public function getQueriedRole(): string|Role|null
 	{
 		return $this->queriedRole;
 	}
 
 
 	/**
-	 * Returns real currently queried Resource. Use by assertion.
-	 * @return mixed
+	 * Returns the resource currently being queried. Used by assertion callbacks.
 	 */
-	public function getQueriedResource()
+	public function getQueriedResource(): string|Resource|null
 	{
 		return $this->queriedResource;
 	}
@@ -648,27 +627,26 @@ class Permission implements Authorizator
 	/**
 	 * Performs a depth-first search of the Role DAG, starting at $role, in order to find a rule
 	 * allowing/denying $role access to a/all $privilege upon $resource.
-	 * @param  bool  $all (true) or one?
-	 * @return mixed  null if no applicable rule is found, otherwise returns ALLOW or DENY
+	 * @param  bool  $all  match a rule covering all privileges (true) or the given $privilege (false)
 	 */
-	private function searchRolePrivileges(bool $all, $role, $resource, $privilege)
+	private function searchRolePrivileges(bool $all, ?string $role, ?string $resource, ?string $privilege): ?bool
 	{
-		$dfs = [
-			'visited' => [],
-			'stack' => [$role],
-		];
+		$visited = [];
+		$stack = [$role];
 
-		while (($role = array_pop($dfs['stack'])) !== null) {
-			if (isset($dfs['visited'][$role])) {
+		while (($role = array_pop($stack)) !== null) {
+			if (isset($visited[$role])) {
 				continue;
 			}
+
 			if ($all) {
 				if ($rules = $this->getRules($resource, $role)) {
 					foreach ($rules['byPrivilege'] as $privilege2 => $rule) {
-						if ($this->getRuleType($resource, $role, $privilege2) === self::DENY) {
-							return self::DENY;
+						if ($this->getRuleType($resource, $role, $privilege2) === self::Deny) {
+							return self::Deny;
 						}
 					}
+
 					if (($type = $this->getRuleType($resource, $role, null)) !== null) {
 						return $type;
 					}
@@ -682,29 +660,26 @@ class Permission implements Authorizator
 				}
 			}
 
-			$dfs['visited'][$role] = true;
-			foreach ($this->roles[$role]['parents'] as $roleParent => $foo) {
-				$dfs['stack'][] = $roleParent;
+			$visited[$role] = true;
+			foreach ($this->roles[$role]['parents'] as $parent => $foo) {
+				$stack[] = $parent;
 			}
 		}
+
 		return null;
 	}
 
 
 	/**
 	 * Returns the rule type associated with the specified Resource, Role, and privilege.
-	 * @param  string|null  $resource
-	 * @param  string|null  $role
-	 * @param  string|null  $privilege
-	 * @return bool|null  null if a rule does not exist or assertion fails, otherwise returns ALLOW or DENY
 	 */
-	private function getRuleType($resource, $role, $privilege): ?bool
+	private function getRuleType(?string $resource, ?string $role, ?string $privilege): ?bool
 	{
 		if (!$rules = $this->getRules($resource, $role)) {
 			return null;
 		}
 
-		if ($privilege === self::ALL) {
+		if ($privilege === self::All) {
 			if (isset($rules['allPrivileges'])) {
 				$rule = $rules['allPrivileges'];
 			} else {
@@ -720,14 +695,16 @@ class Permission implements Authorizator
 		if ($rule['assert'] === null || $rule['assert']($this, $role, $resource, $privilege)) {
 			return $rule['type'];
 
-		} elseif ($resource !== self::ALL || $role !== self::ALL || $privilege !== self::ALL) {
+		} elseif ($resource !== self::All || $role !== self::All || $privilege !== self::All) {
 			return null;
 
-		} elseif ($rule['type'] === self::ALLOW) {
-			return self::DENY;
+		} elseif ($rule['type'] === self::Allow) {
+			// failed assertion on the ultimate default rule (all roles, all resources, all privileges):
+			// there is nothing left to fall back to, so the inverted type is returned to give a definite answer
+			return self::Deny;
 
 		} else {
-			return self::ALLOW;
+			return self::Allow;
 		}
 	}
 
@@ -735,31 +712,34 @@ class Permission implements Authorizator
 	/**
 	 * Returns the rules associated with a Resource and a Role, or null if no such rules exist.
 	 * If the $create parameter is true, then a rule set is first created and then returned to the caller.
-	 * @param  string|null  $resource
-	 * @param  string|null  $role
+	 * @return array<string, mixed>|null
 	 */
-	private function &getRules($resource, $role, bool $create = false): ?array
+	private function &getRules(?string $resource, ?string $role, bool $create = false): ?array
 	{
 		$null = null;
-		if ($resource === self::ALL) {
+		if ($resource === self::All) {
 			$visitor = &$this->rules['allResources'];
 		} else {
 			if (!isset($this->rules['byResource'][$resource])) {
 				if (!$create) {
 					return $null;
 				}
+
 				$this->rules['byResource'][$resource] = [];
 			}
+
 			$visitor = &$this->rules['byResource'][$resource];
 		}
 
-		if ($role === self::ALL) {
+		if ($role === self::All) {
 			if (!isset($visitor['allRoles'])) {
 				if (!$create) {
 					return $null;
 				}
+
 				$visitor['allRoles']['byPrivilege'] = [];
 			}
+
 			return $visitor['allRoles'];
 		}
 
@@ -767,6 +747,7 @@ class Permission implements Authorizator
 			if (!$create) {
 				return $null;
 			}
+
 			$visitor['byRole'][$role]['byPrivilege'] = [];
 		}
 

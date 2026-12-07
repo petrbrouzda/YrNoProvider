@@ -1,38 +1,36 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\Forms\Controls;
 
 use Nette;
 use Nette\Application\UI\Presenter;
+use Stringable;
 
 
 /**
- * CSRF protection field.
+ * @deprecated default protection is sufficient
  */
 class CsrfProtection extends HiddenField
 {
-	public const PROTECTION = 'Nette\Forms\Controls\CsrfProtection::validateCsrf';
+	public const Protection = 'Nette\Forms\Controls\CsrfProtection::validateCsrf';
 
-	/** @var Nette\Http\Session|null */
-	public $session;
+	/** @deprecated use CsrfProtection::Protection */
+	public const PROTECTION = self::Protection;
+
+	public ?Nette\Http\Session $session = null;
 
 
-	/**
-	 * @param string|object  $errorMessage
-	 */
-	public function __construct($errorMessage)
+	public function __construct(string|Stringable|null $errorMessage = null)
 	{
 		parent::__construct();
 		$this->setOmitted()
 			->setRequired()
-			->addRule(self::PROTECTION, $errorMessage);
+			->addRule(self::Protection, $errorMessage);
 
 		$this->monitor(Presenter::class, function (Presenter $presenter): void {
 			if (!$this->session) {
@@ -51,10 +49,9 @@ class CsrfProtection extends HiddenField
 
 
 	/**
-	 * @return static
 	 * @internal
 	 */
-	public function setValue($value)
+	public function setValue(mixed $value): static
 	{
 		return $this;
 	}
@@ -62,7 +59,7 @@ class CsrfProtection extends HiddenField
 
 	public function loadHttpData(): void
 	{
-		$this->value = $this->getHttpData(Nette\Forms\Form::DATA_TEXT);
+		$this->value = $this->getHttpData(Nette\Forms\Form::DataText);
 	}
 
 
@@ -71,20 +68,20 @@ class CsrfProtection extends HiddenField
 		if (!$this->session) {
 			throw new Nette\InvalidStateException('Session initialization error');
 		}
+
 		$session = $this->session->getSection(self::class);
-		if (!isset($session->token)) {
-			$session->token = Nette\Utils\Random::generate();
+		if (!$session->get('token')) {
+			$session->set('token', Nette\Utils\Random::generate());
 		}
-		return $session->token ^ $this->session->getId();
+
+		return $session->get('token') ^ $this->session->getId();
 	}
 
 
-	private function generateToken(string $random = null): string
+	private function generateToken(?string $random = null): string
 	{
-		if ($random === null) {
-			$random = Nette\Utils\Random::generate(10);
-		}
-		return $random . base64_encode(sha1($this->getToken() . $random, true));
+		$random ??= Nette\Utils\Random::generate();
+		return $random . base64_encode(sha1($this->getToken() . $random, binary: true));
 	}
 
 

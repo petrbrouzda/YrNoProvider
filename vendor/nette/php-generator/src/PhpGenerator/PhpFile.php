@@ -1,43 +1,65 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\PhpGenerator;
 
 use Nette;
+use function count;
 
 
 /**
- * Instance of PHP file.
- *
- * Generates:
- * - opening tag (<?php)
- * - doc comments
- * - one or more namespaces
+ * Represents a complete PHP file with namespaces, classes, and functions.
  */
 final class PhpFile
 {
-	use Nette\SmartObject;
 	use Traits\CommentAware;
 
-	/** @var PhpNamespace[] */
-	private $namespaces = [];
-
-	/** @var bool */
-	private $strictTypes = false;
+	/** @var array<string, PhpNamespace> */
+	private array $namespaces = [];
+	private bool $strictTypes = false;
 
 
+	/**
+	 * Parses PHP source code and returns the resulting PhpFile representation.
+	 */
 	public static function fromCode(string $code): self
 	{
 		return (new Factory)->fromCode($code);
 	}
 
 
+	/**
+	 * Adds a namespace, class-like type, or function to the file.
+	 * Class-like types and functions are placed into their respective namespace (created if needed).
+	 */
+	public function add(ClassType|InterfaceType|TraitType|EnumType|GlobalFunction|PhpNamespace $item): static
+	{
+		if ($item instanceof PhpNamespace) {
+			if (isset($this->namespaces[$name = $item->getName()])) {
+				throw new Nette\InvalidStateException("Namespace '$name' already exists in the file.");
+			}
+			$this->namespaces[$name] = $item;
+			$this->refreshBracketedSyntax();
+
+		} elseif ($item instanceof GlobalFunction) {
+			$this->addNamespace('')->add($item);
+
+		} else {
+			$this->addNamespace($item->getNamespace()?->getName() ?? '')->add($item);
+		}
+
+		return $this;
+	}
+
+
+	/**
+	 * Adds a class to the file. Accepts the fully qualified name including namespace.
+	 * @throws Nette\InvalidStateException if the class already exists
+	 */
 	public function addClass(string $name): ClassType
 	{
 		return $this
@@ -46,7 +68,11 @@ final class PhpFile
 	}
 
 
-	public function addInterface(string $name): ClassType
+	/**
+	 * Adds an interface to the file. Accepts the fully qualified name including namespace.
+	 * @throws Nette\InvalidStateException if the interface already exists
+	 */
+	public function addInterface(string $name): InterfaceType
 	{
 		return $this
 			->addNamespace(Helpers::extractNamespace($name))
@@ -54,7 +80,11 @@ final class PhpFile
 	}
 
 
-	public function addTrait(string $name): ClassType
+	/**
+	 * Adds a trait to the file. Accepts the fully qualified name including namespace.
+	 * @throws Nette\InvalidStateException if the trait already exists
+	 */
+	public function addTrait(string $name): TraitType
 	{
 		return $this
 			->addNamespace(Helpers::extractNamespace($name))
@@ -62,7 +92,11 @@ final class PhpFile
 	}
 
 
-	public function addEnum(string $name): ClassType
+	/**
+	 * Adds an enum to the file. Accepts the fully qualified name including namespace.
+	 * @throws Nette\InvalidStateException if the enum already exists
+	 */
+	public function addEnum(string $name): EnumType
 	{
 		return $this
 			->addNamespace(Helpers::extractNamespace($name))
@@ -70,27 +104,10 @@ final class PhpFile
 	}
 
 
-	/** @param  string|PhpNamespace  $namespace */
-	public function addNamespace($namespace): PhpNamespace
-	{
-		if ($namespace instanceof PhpNamespace) {
-			$res = $this->namespaces[$namespace->getName()] = $namespace;
-
-		} elseif (is_string($namespace)) {
-			$res = $this->namespaces[$namespace] = $this->namespaces[$namespace] ?? new PhpNamespace($namespace);
-
-		} else {
-			throw new Nette\InvalidArgumentException('Argument must be string|PhpNamespace.');
-		}
-
-		foreach ($this->namespaces as $namespace) {
-			$namespace->setBracketedSyntax(count($this->namespaces) > 1 && isset($this->namespaces['']));
-		}
-
-		return $res;
-	}
-
-
+	/**
+	 * Adds a function to the file. Accepts the fully qualified name including namespace.
+	 * @throws Nette\InvalidStateException if the function already exists
+	 */
 	public function addFunction(string $name): GlobalFunction
 	{
 		return $this
@@ -99,14 +116,39 @@ final class PhpFile
 	}
 
 
-	/** @return PhpNamespace[] */
+	/**
+	 * Adds a namespace to the file, or returns the existing one if it already exists.
+	 */
+	public function addNamespace(string|PhpNamespace $namespace): PhpNamespace
+	{
+		$res = $namespace instanceof PhpNamespace
+			? ($this->namespaces[$namespace->getName()] = $namespace)
+			: ($this->namespaces[$namespace] ??= new PhpNamespace($namespace));
+
+		$this->refreshBracketedSyntax();
+		return $res;
+	}
+
+
+	/**
+	 * Removes a namespace from the file.
+	 */
+	public function removeNamespace(string|PhpNamespace $namespace): static
+	{
+		$name = $namespace instanceof PhpNamespace ? $namespace->getName() : $namespace;
+		unset($this->namespaces[$name]);
+		return $this;
+	}
+
+
+	/** @return array<string, PhpNamespace> */
 	public function getNamespaces(): array
 	{
 		return $this->namespaces;
 	}
 
 
-	/** @return ClassType[] */
+	/** @return array<string, ClassType|InterfaceType|TraitType|EnumType>  fully qualified name => class */
 	public function getClasses(): array
 	{
 		$classes = [];
@@ -121,7 +163,7 @@ final class PhpFile
 	}
 
 
-	/** @return GlobalFunction[] */
+	/** @return array<string, GlobalFunction>  fully qualified name => function */
 	public function getFunctions(): array
 	{
 		$functions = [];
@@ -136,8 +178,11 @@ final class PhpFile
 	}
 
 
-	/** @return static */
-	public function addUse(string $name, ?string $alias = null, string $of = PhpNamespace::NAME_NORMAL): self
+	/**
+	 * Adds a use statement to the root (unnamed) namespace.
+	 * @param  PhpNamespace::Name*  $of
+	 */
+	public function addUse(string $name, ?string $alias = null, string $of = PhpNamespace::NameNormal): static
 	{
 		$this->addNamespace('')->addUse($name, $alias, $of);
 		return $this;
@@ -145,12 +190,11 @@ final class PhpFile
 
 
 	/**
-	 * Adds declare(strict_types=1) to output.
-	 * @return static
+	 * Enables or disables the declare(strict_types=1) statement.
 	 */
-	public function setStrictTypes(bool $on = true): self
+	public function setStrictTypes(bool $state = true): static
 	{
-		$this->strictTypes = $on;
+		$this->strictTypes = $state;
 		return $this;
 	}
 
@@ -161,24 +205,16 @@ final class PhpFile
 	}
 
 
-	/** @deprecated  use hasStrictTypes() */
-	public function getStrictTypes(): bool
+	public function __toString(): string
 	{
-		return $this->strictTypes;
+		return (new Printer)->printFile($this);
 	}
 
 
-	public function __toString(): string
+	private function refreshBracketedSyntax(): void
 	{
-		try {
-			return (new Printer)->printFile($this);
-		} catch (\Throwable $e) {
-			if (PHP_VERSION_ID >= 70400) {
-				throw $e;
-			}
-
-			trigger_error('Exception in ' . __METHOD__ . "(): {$e->getMessage()} in {$e->getFile()}:{$e->getLine()}", E_USER_ERROR);
-			return '';
+		foreach ($this->namespaces as $namespace) {
+			$namespace->setBracketedSyntax(count($this->namespaces) > 1 && isset($this->namespaces['']));
 		}
 	}
 }

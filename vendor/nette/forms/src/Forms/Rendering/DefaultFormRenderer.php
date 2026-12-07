@@ -1,26 +1,23 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\Forms\Rendering;
 
 use Nette;
 use Nette\HtmlStringable;
 use Nette\Utils\Html;
+use function count;
 
 
 /**
- * Converts a Form into the HTML output.
+ * Converts a form into HTML output using a table-based layout configurable via the $wrappers array.
  */
 class DefaultFormRenderer implements Nette\Forms\FormRenderer
 {
-	use Nette\SmartObject;
-
 	/**
 	 *  /--- form.container
 	 *
@@ -56,8 +53,9 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 	 *      \---
 	 *    \---
 	 *  \--
-	 * @var array of HTML tags */
-	public $wrappers = [
+	 * @var array<string, array<string, Html|string|null>>
+	 */
+	public array $wrappers = [
 		'form' => [
 			'container' => null,
 		],
@@ -118,39 +116,38 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 		],
 	];
 
-	/** @var Nette\Forms\Form */
-	protected $form;
-
-	/** @var int */
-	protected $counter;
+	protected Nette\Forms\Form $form;
+	protected int $counter = 0;
 
 
 	/**
 	 * Provides complete form rendering.
-	 * @param  string  $mode  'begin', 'errors', 'ownerrors', 'body', 'end' or empty to render all
+	 * @param  ?string  $mode  'begin', 'errors', 'ownerrors', 'body', 'end' or empty to render all
 	 */
-	public function render(Nette\Forms\Form $form, string $mode = null): string
+	public function render(Nette\Forms\Form $form, ?string $mode = null): string
 	{
-		if ($this->form !== $form) {
-			$this->form = $form;
-		}
+		$this->form = $form;
 
 		$s = '';
 		if (!$mode || $mode === 'begin') {
 			$s .= $this->renderBegin();
 		}
+
 		if (!$mode || strtolower($mode) === 'ownerrors') {
 			$s .= $this->renderErrors();
 
 		} elseif ($mode === 'errors') {
-			$s .= $this->renderErrors(null, false);
+			$s .= $this->renderErrors(own: false);
 		}
+
 		if (!$mode || $mode === 'body') {
 			$s .= $this->renderBody();
 		}
+
 		if (!$mode || $mode === 'end') {
 			$s .= $this->renderEnd();
 		}
+
 		return $s;
 	}
 
@@ -177,9 +174,10 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 				$name = urldecode($parts[0]);
 				$prefix = explode('[', $name, 2)[0];
 				if (!isset($this->form[$prefix])) {
-					$s .= Html::el('input', ['type' => 'hidden', 'name' => $name, 'value' => urldecode($parts[1])]);
+					$s .= Html::el('input', ['type' => 'hidden', 'name' => $name, 'value' => urldecode($parts[1] ?? '')]);
 				}
 			}
+
 			return $el->startTag() . ($s ? "\n\t" . $this->getWrapper('hidden container')->setHtml($s) : '');
 
 		} else {
@@ -199,9 +197,7 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 				$s .= $control->getControl();
 			}
 		}
-		if (iterator_count($this->form->getComponents(true, Nette\Forms\Controls\TextInput::class)) < 2) {
-			$s .= '<!--[if IE]><input type=IEbug disabled style="display:none"><![endif]-->';
-		}
+
 		if ($s) {
 			$s = $this->getWrapper('hidden container')->setHtml($s) . "\n";
 		}
@@ -213,7 +209,7 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 	/**
 	 * Renders validation errors (per form or per control).
 	 */
-	public function renderErrors(Nette\Forms\Control $control = null, bool $own = true): string
+	public function renderErrors(?Nette\Forms\Control $control = null, bool $own = true): string
 	{
 		$errors = $control
 			? $control->getErrors()
@@ -222,21 +218,24 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 	}
 
 
+	/** @param  list<string|\Stringable>  $errors */
 	private function doRenderErrors(array $errors, bool $control): string
 	{
 		if (!$errors) {
 			return '';
 		}
+
 		$container = $this->getWrapper($control ? 'control errorcontainer' : 'error container');
-		$item = $this->getWrapper($control ? 'control erroritem' : 'error item');
+		$itemPrototype = $this->getWrapper($control ? 'control erroritem' : 'error item');
 
 		foreach ($errors as $error) {
-			$item = clone $item;
+			$item = clone $itemPrototype;
 			if ($error instanceof HtmlStringable) {
 				$item->addHtml($error);
 			} else {
 				$item->setText($error);
 			}
+
 			$container->addHtml($item);
 		}
 
@@ -261,7 +260,7 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 				continue;
 			}
 
-			$container = $group->getOption('container', $defaultContainer);
+			$container = $group->getOption('container') ?? $defaultContainer;
 			$container = $container instanceof Html
 				? clone $container
 				: Html::el($container);
@@ -281,6 +280,7 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 				if ($translator !== null) {
 					$text = $translator->translate($text);
 				}
+
 				$s .= "\n" . $this->getWrapper('group label')->setText($text) . "\n";
 			}
 
@@ -292,6 +292,7 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 				if ($translator !== null) {
 					$text = $translator->translate($text);
 				}
+
 				$s .= $this->getWrapper('group description')->setText($text) . "\n";
 			}
 
@@ -314,14 +315,9 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 
 	/**
 	 * Renders group of controls.
-	 * @param  Nette\Forms\Container|Nette\Forms\ControlGroup  $parent
 	 */
-	public function renderControls($parent): string
+	public function renderControls(Nette\Forms\Container|Nette\Forms\ControlGroup $parent): string
 	{
-		if (!($parent instanceof Nette\Forms\Container || $parent instanceof Nette\Forms\ControlGroup)) {
-			throw new Nette\InvalidArgumentException('Argument must be Nette\Forms\Container or Nette\Forms\ControlGroup instance.');
-		}
-
 		$container = $this->getWrapper('controls container');
 
 		$buttons = null;
@@ -341,6 +337,7 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 					$container->addHtml($this->renderPairMulti($buttons));
 					$buttons = null;
 				}
+
 				$container->addHtml($this->renderPair($control));
 			}
 		}
@@ -372,6 +369,7 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 		if (++$this->counter % 2) {
 			$pair->class($this->getValue('pair .odd'), true);
 		}
+
 		$pair->id = $control->getOption('id');
 		return $pair->render(0);
 	}
@@ -385,9 +383,6 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 	{
 		$s = [];
 		foreach ($controls as $control) {
-			if (!$control instanceof Nette\Forms\Control) {
-				throw new Nette\InvalidArgumentException('Argument must be array of Nette\Forms\Control instances.');
-			}
 			$description = $control->getOption('description');
 			if ($description instanceof HtmlStringable) {
 				$description = ' ' . $description;
@@ -396,6 +391,7 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 				if ($control instanceof Nette\Forms\Controls\BaseControl) {
 					$description = $control->translate($description);
 				}
+
 				$description = ' ' . $this->getWrapper('control description')->setText($description);
 
 			} else {
@@ -403,15 +399,18 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 			}
 
 			$control->setOption('rendered', true);
-			$el = $control->getControl();
+			$el = $this->renderControlElement($control);
 			if ($el instanceof Html) {
 				if ($el->getName() === 'input') {
 					$el->class($this->getValue("control .$el->type"), true);
 				}
+
 				$el->class($this->getValue('control .error'), $control->hasErrors());
 			}
+
 			$s[] = $el . $description;
 		}
+
 		$pair = $this->getWrapper('pair container');
 		$pair->addHtml($this->renderLabel($control));
 		$pair->addHtml($this->getWrapper('control container')->setHtml(implode(' ', $s)));
@@ -425,7 +424,7 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 	public function renderLabel(Nette\Forms\Control $control): Html
 	{
 		$suffix = $this->getValue('label suffix') . ($control->isRequired() ? $this->getValue('label requiredsuffix') : '');
-		$label = $control->getLabel();
+		$label = $this->renderLabelElement($control);
 		if ($label instanceof Html) {
 			$label->addHtml($suffix);
 			if ($control->isRequired()) {
@@ -434,6 +433,7 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 		} elseif ($label != null) { // @intentionally ==
 			$label .= $suffix;
 		}
+
 		return $this->getWrapper('label container')->setHtml((string) $label);
 	}
 
@@ -447,6 +447,7 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 		if ($this->counter % 2) {
 			$body->class($this->getValue('control .odd'), true);
 		}
+
 		if (!$this->getWrapper('pair container')->getName()) {
 			$body->class($control->getOption('class'), true);
 			$body->id = $control->getOption('id');
@@ -460,6 +461,7 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 			if ($control instanceof Nette\Forms\Controls\BaseControl) {
 				$description = $control->translate($description);
 			}
+
 			$description = ' ' . $this->getWrapper('control description')->setText($description);
 
 		} else {
@@ -473,26 +475,44 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 		$els = $errors = [];
 		renderControl:
 		$control->setOption('rendered', true);
-		$el = $control->getControl();
+		$el = $this->renderControlElement($control);
 		if ($el instanceof Html) {
 			if ($el->getName() === 'input') {
 				$el->class($this->getValue("control .$el->type"), true);
 			}
+
 			$el->class($this->getValue('control .error'), $control->hasErrors());
 		}
+
 		$els[] = $el;
-		$errors = array_merge($errors, $control->getErrors());
+		$errors = [...$errors, ...$control->getErrors()];
 
 		if ($nextTo = $control->getOption('nextTo')) {
 			$control = $control->getForm()->getComponent($nextTo);
+			assert($control instanceof Nette\Forms\Control);
 			$body->class($this->getValue('control .multi'), true);
 			goto renderControl;
 		}
 
-		return $body->setHtml(implode('', $els) . $description . $this->doRenderErrors($errors, true));
+		return $body->setHtml(implode('', $els) . $description . $this->doRenderErrors($errors, control: true));
 	}
 
 
+	protected function renderLabelElement(Nette\Forms\Control $control): Html|string|null
+	{
+		return $control->getLabel();
+	}
+
+
+	protected function renderControlElement(Nette\Forms\Control $control): Html|string
+	{
+		return $control->getControl();
+	}
+
+
+	/**
+	 * Returns a clone of the wrapper element specified by 'section key' (e.g. 'control errorcontainer').
+	 */
 	public function getWrapper(string $name): Html
 	{
 		$data = $this->getValue($name);
@@ -500,11 +520,9 @@ class DefaultFormRenderer implements Nette\Forms\FormRenderer
 	}
 
 
-	/** @return mixed */
-	protected function getValue(string $name)
+	protected function getValue(string $name): mixed
 	{
 		$name = explode(' ', $name);
-		$data = &$this->wrappers[$name[0]][$name[1]];
-		return $data;
+		return $this->wrappers[$name[0]][$name[1]] ?? null;
 	}
 }

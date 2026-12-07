@@ -1,39 +1,30 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Tester.
  * Copyright (c) 2009 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Tester\Runner;
 
-use Tester\CodeCoverage;
-use Tester\Dumper;
-use Tester\Environment;
-use Tester\Helpers;
+use Tester\{Ansi, CodeCoverage, Dumper, Environment, Helpers};
+use function count, function_exists, in_array, ini_get;
+use const PHP_SAPI;
 
 
 /**
- * CLI Tester.
+ * Parses CLI options, configures the runner, and executes the test suite.
  */
 class CliTester
 {
-	/** @var array */
-	private $options;
-
-	/** @var PhpInterpreter */
-	private $interpreter;
-
-	/** @var bool */
-	private $debugMode = true;
-
-	/** @var string|null */
-	private $stdoutFormat;
+	/** @var array<string, mixed>  parsed command-line options */
+	private array $options;
+	private PhpInterpreter $interpreter;
+	private bool $debugMode = true;
+	private ?string $stdoutFormat = null;
 
 
-	public function run(): ?int
+	public function run(): int
 	{
 		Environment::setupColors();
 		$this->setupErrors();
@@ -50,21 +41,24 @@ class CliTester
 
 		if ($cmd->isEmpty() || $this->options['--help']) {
 			$cmd->help();
-			return null;
+			return 0;
 		}
 
 		$this->createPhpInterpreter();
 
 		if ($this->options['--info']) {
 			$job = new Job(new Test(__DIR__ . '/info.php'), $this->interpreter);
+			$job->setTempDirectory($this->options['--temp']);
 			$job->run();
 			echo $job->getTest()->stdout;
-			return null;
+			return 0;
 		}
 
 		$runner = $this->createRunner();
-		$runner->setEnvironmentVariable(Environment::RUNNER, '1');
-		$runner->setEnvironmentVariable(Environment::COLORS, (string) (int) Environment::$useColors);
+		$runner->setEnvironmentVariable(Environment::VariableRunner, '1');
+		$runner->setEnvironmentVariable(Environment::VariableColors, (string) (int) Environment::$useColors);
+
+		$this->installInterruptHandler();
 
 		if ($this->options['--coverage']) {
 			$coverageFile = $this->prepareCodeCoverage($runner);
@@ -73,20 +67,32 @@ class CliTester
 		if ($this->stdoutFormat !== null) {
 			ob_clean();
 		}
+
 		ob_end_flush();
+
+		if (
+			$this->interpreter->isXdebugActive()
+			&& in_array($this->stdoutFormat, [null, 'console', 'console-lines'], true)
+			&& ($runner->getEnvironmentVariables()[Environment::VariableCoverageEngine] ?? null) !== CodeCoverage\Collector::EngineXdebug
+		) {
+			echo Ansi::colorize('Warning: Xdebug is active and makes the run many times slower.', 'red') . "\n";
+		}
+
+		echo Ansi::hideCursor();
+		register_shutdown_function(fn() => print Ansi::showCursor());
 
 		if ($this->options['--watch']) {
 			$this->watch($runner);
-			return null;
+			return 0;
 		}
 
 		$result = $runner->run();
 
 		if (isset($coverageFile) && preg_match('#\.(?:html?|xml)$#D', $coverageFile)) {
-			$this->finishCodeCoverage($coverageFile);
+			$result = $this->finishCodeCoverage($coverageFile) && $result;
 		}
 
-		return $result ? 0 : 1;
+		return $result && $runner->getTestCount() ? 0 : 1;
 	}
 
 
@@ -94,78 +100,97 @@ class CliTester
 	{
 		$outputFiles = [];
 
-		echo <<<'XX'
- _____ ___  ___ _____ ___  ___
-|_   _/ __)( __/_   _/ __)| _ )
-  |_| \___ /___) |_| \___ |_|_\  v2.4.1
+		printf(
+			<<<'XX'
+				 _____ ___  ___ _____ ___  ___
+				|_   _/ __)( __/_   _/ __)| _ )
+				  |_| \___ /___) |_| \___ |_|_\  v%s
 
 
-XX;
+				XX,
+			Environment::Version,
+		);
 
-		$cmd = new CommandLine(<<<'XX'
-Usage:
-    tester [options] [<test file> | <directory>]...
+		$cmd = new CommandLine(
+			<<<'XX'
+				Usage:
+				    tester [options] [<test file> | <directory>]...
 
-Options:
-    -p <path>                    Specify PHP interpreter to run (default: php).
-    -c <path>                    Look for php.ini file (or look in directory) <path>.
-    -C                           Use system-wide php.ini.
-    -d <key=value>...            Define INI entry 'key' with value 'value'.
-    -s                           Show information about skipped tests.
-    --stop-on-fail               Stop execution upon the first failure.
-    -j <num>                     Run <num> jobs in parallel (default: 8).
-    -o <console|tap|junit|log|none>  (e.g. -o junit:output.xml)
-                                 Specify one or more output formats with optional file name.
-    -w | --watch <path>          Watch directory.
-    -i | --info                  Show tests environment info and exit.
-    --setup <path>               Script for runner setup.
-    --temp <path>                Path to temporary directory. Default by sys_get_temp_dir().
-    --colors [1|0]               Enable or disable colors.
-    --coverage <path>            Generate code coverage report to file.
-    --coverage-src <path>        Path to source code.
-    -h | --help                  This help.
+				Options:
+				    -p <path>                    Specify PHP interpreter to run (default: php).
+				    -c <path>                    Use custom php.ini, ignore system configuration.
+				    -C                           With -c, include system configuration as well.
+				    -d <key=value>...            Define INI entry 'key' with value 'value'.
+				    -s                           Show information about skipped tests.
+				    --stop-on-fail               Stop execution upon the first failure.
+				    --timeout <seconds>          Time limit for each test in seconds, can be overridden by @timeout.
+				    -j <num>                     Run <num> jobs in parallel (default: 8).
+				    -o <console|console-lines|github|tap|junit|log|none>  (e.g. -o junit:output.xml)
+				                                 Specify one or more output formats with optional file name.
+				    -w | --watch <path>          Watch directory.
+				    --slowest [<count>]          Print the 10 (or <count>) slowest tests after the run.
+				    -i | --info                  Show tests environment info and exit.
+				    --setup <path>               Script for runner setup.
+				    --temp <path>                Path to temporary directory. Default by sys_get_temp_dir().
+				    --colors [1|0]               Enable or disable colors.
+				    --coverage <path>            Generate code coverage report to file.
+				    --coverage-src <path>        Path to source code.
+				    -h | --help                  This help.
 
-XX
-		, [
-			'-c' => [CommandLine::REALPATH => true],
-			'--watch' => [CommandLine::REPEATABLE => true, CommandLine::REALPATH => true],
-			'--setup' => [CommandLine::REALPATH => true],
-			'--temp' => [CommandLine::REALPATH => true],
-			'paths' => [CommandLine::REPEATABLE => true, CommandLine::VALUE => getcwd()],
-			'--debug' => [],
-			'--cider' => [],
-			'--coverage-src' => [CommandLine::REALPATH => true, CommandLine::REPEATABLE => true],
-			'-o' => [CommandLine::REPEATABLE => true, CommandLine::NORMALIZER => function ($arg) use (&$outputFiles) {
-				[$format, $file] = explode(':', $arg, 2) + [1 => null];
+				XX,
+			[
+				'-c' => [CommandLine::RealPath => true],
+				'--watch' => [CommandLine::Repeatable => true, CommandLine::RealPath => true],
+				'--setup' => [CommandLine::RealPath => true],
+				'--temp' => [],
+				'--slowest' => [CommandLine::Normalizer => function ($arg) {
+					if ($arg !== true && !ctype_digit((string) $arg)) {
+						throw new \Exception('Value of option --slowest must be a number.');
+					}
+					return $arg;
+				}],
+				'paths' => [CommandLine::Repeatable => true, CommandLine::Value => getcwd()],
+				'--debug' => [],
+				'--cider' => [],
+				'--coverage-src' => [CommandLine::RealPath => true, CommandLine::Repeatable => true],
+				'-o' => [CommandLine::Repeatable => true, CommandLine::Normalizer => function ($arg) use (&$outputFiles) {
+					[$format, $file] = explode(':', $arg, 2) + [1 => null];
 
-				if (isset($outputFiles[$file])) {
-					throw new \Exception(
-						$file === null
-							? 'Option -o <format> without file name parameter can be used only once.'
-							: "Cannot specify output by -o into file '$file' more then once."
-					);
-				} elseif ($file === null) {
-					$this->stdoutFormat = $format;
-				}
-				$outputFiles[$file] = true;
+					if (isset($outputFiles[$file ?? ''])) {
+						throw new \Exception(
+							$file === null
+								? 'Option -o <format> without file name parameter can be used only once.'
+								: "Cannot specify output by -o into file '$file' more than once.",
+						);
+					} elseif ($file === null) {
+						$this->stdoutFormat = $format;
+					}
 
-				return [$format, $file];
-			}],
-		]);
+					$outputFiles[$file ?? ''] = true;
 
-		if (isset($_SERVER['argv'])) {
-			if (($tmp = array_search('-l', $_SERVER['argv'], true))
-				|| ($tmp = array_search('-log', $_SERVER['argv'], true))
-				|| ($tmp = array_search('--log', $_SERVER['argv'], true))
+					return [$format, $file];
+				}],
+			],
+		);
+
+		/** @var list<string> $argv */
+		$argv = $_SERVER['argv'] ?? [];
+		if ($argv) {
+			if (
+				($tmp = array_search('-l', $argv, strict: true))
+				|| ($tmp = array_search('-log', $argv, strict: true))
+				|| ($tmp = array_search('--log', $argv, strict: true))
 			) {
-				$_SERVER['argv'][$tmp] = '-o';
-				$_SERVER['argv'][$tmp + 1] = 'log:' . $_SERVER['argv'][$tmp + 1];
+				$argv[$tmp] = '-o';
+				$argv[$tmp + 1] = 'log:' . $argv[$tmp + 1];
 			}
 
-			if ($tmp = array_search('--tap', $_SERVER['argv'], true)) {
-				unset($_SERVER['argv'][$tmp]);
-				$_SERVER['argv'] = array_merge($_SERVER['argv'], ['-o', 'tap']);
+			if ($tmp = array_search('--tap', $argv, strict: true)) {
+				unset($argv[$tmp]);
+				$argv = [...$argv, '-o', 'tap'];
 			}
+
+			$_SERVER['argv'] = $argv;
 		}
 
 		$this->options = $cmd->parse();
@@ -175,8 +200,10 @@ XX
 			} elseif (($real = realpath($temp)) === false) {
 				echo "Note: System temporary directory '$temp' does not exist.\n";
 			} else {
-				$this->options['--temp'] = rtrim($real, DIRECTORY_SEPARATOR);
+				$this->options['--temp'] = Helpers::prepareTempDir($real);
 			}
+		} else {
+			$this->options['--temp'] = Helpers::prepareTempDir($this->options['--temp']);
 		}
 
 		return $cmd;
@@ -185,11 +212,12 @@ XX
 
 	private function createPhpInterpreter(): void
 	{
-		$args = $this->options['-C'] ? [] : ['-n'];
+		$args = [];
 		if ($this->options['-c']) {
+			if (!$this->options['-C']) {
+				$args[] = '-n';
+			}
 			array_push($args, '-c', $this->options['-c']);
-		} elseif (!$this->options['--info'] && !$this->options['-C']) {
-			echo "Note: No php.ini is used.\n";
 		}
 
 		if (in_array($this->stdoutFormat, ['tap', 'junit'], true)) {
@@ -203,7 +231,7 @@ XX
 		$this->interpreter = new PhpInterpreter($this->options['-p'], $args);
 
 		if ($error = $this->interpreter->getStartupError()) {
-			echo Dumper::color('red', "PHP startup error: $error") . "\n";
+			echo Ansi::colorize("PHP startup error: $error", 'red') . "\n";
 		}
 	}
 
@@ -213,46 +241,40 @@ XX
 		$runner = new Runner($this->interpreter);
 		$runner->paths = $this->options['paths'];
 		$runner->threadCount = max(1, (int) $this->options['-j']);
-		$runner->stopOnFail = $this->options['--stop-on-fail'];
+		$runner->timeout = $this->options['--timeout'] === null ? null : (float) $this->options['--timeout'];
+		$runner->stopOnFail = (bool) $this->options['--stop-on-fail'];
+		$runner->setTempDirectory($this->options['--temp']);
 
-		if ($this->options['--temp'] !== null) {
-			$runner->setTempDirectory($this->options['--temp']);
-		}
+		$slowest = $this->options['--slowest'] === null
+			? null
+			: ($this->options['--slowest'] === true ? 10 : max(1, (int) $this->options['--slowest']));
 
 		if ($this->stdoutFormat === null) {
 			$runner->outputHandlers[] = new Output\ConsolePrinter(
 				$runner,
 				(bool) $this->options['-s'],
-				'php://output',
-				(bool) $this->options['--cider']
+				mode: $this->options['--cider'] ? Output\ConsolePrinter::ModeCider : Output\ConsolePrinter::ModeDots,
+				slowestCount: $slowest,
 			);
 		}
 
 		foreach ($this->options['-o'] as $output) {
 			[$format, $file] = $output;
-			switch ($format) {
-				case 'console':
-					$runner->outputHandlers[] = new Output\ConsolePrinter($runner, (bool) $this->options['-s'], $file, (bool) $this->options['--cider']);
-					break;
-
-				case 'tap':
-					$runner->outputHandlers[] = new Output\TapPrinter($file);
-					break;
-
-				case 'junit':
-					$runner->outputHandlers[] = new Output\JUnitPrinter($file);
-					break;
-
-				case 'log':
-					$runner->outputHandlers[] = new Output\Logger($runner, $file);
-					break;
-
-				case 'none':
-					break;
-
-				default:
-					throw new \LogicException("Undefined output printer '$format'.'");
-			}
+			match ($format) {
+				'console', 'console-lines' => $runner->outputHandlers[] = new Output\ConsolePrinter(
+					$runner,
+					(bool) $this->options['-s'],
+					$file,
+					mode: $format === 'console-lines' ? Output\ConsolePrinter::ModeLines : Output\ConsolePrinter::ModeDots,
+					slowestCount: $slowest,
+				),
+				'github' => $runner->outputHandlers[] = new Output\GitHubActionsPrinter($file),
+				'tap' => $runner->outputHandlers[] = new Output\TapPrinter($file),
+				'junit' => $runner->outputHandlers[] = new Output\JUnitPrinter($file),
+				'log' => $runner->outputHandlers[] = new Output\Logger($runner, $file),
+				'none' => null,
+				default => throw new \LogicException("Undefined output printer '$format'."),
+			};
 		}
 
 		if ($this->options['--setup']) {
@@ -260,6 +282,16 @@ XX
 				require func_get_arg(0);
 			})($this->options['--setup']);
 		}
+
+		// annotates failures in the pull request diff view when running on GitHub Actions
+		if (
+			$this->stdoutFormat === null
+			&& getenv('GITHUB_ACTIONS')
+			&& !array_filter($runner->outputHandlers, fn($handler) => $handler instanceof Output\GitHubActionsPrinter)
+		) {
+			$runner->outputHandlers[] = new Output\GitHubActionsPrinter;
+		}
+
 		return $runner;
 	}
 
@@ -272,18 +304,19 @@ XX
 		}
 
 		file_put_contents($this->options['--coverage'], '');
-		$file = realpath($this->options['--coverage']);
+		$file = realpath($this->options['--coverage'])
+			?: throw new \RuntimeException("Cannot resolve path '{$this->options['--coverage']}'.");
 
 		[$engine, $version] = reset($engines);
 
-		$runner->setEnvironmentVariable(Environment::COVERAGE, $file);
-		$runner->setEnvironmentVariable(Environment::COVERAGE_ENGINE, $engine);
+		$runner->setEnvironmentVariable(Environment::VariableCoverage, $file);
+		$runner->setEnvironmentVariable(Environment::VariableCoverageEngine, $engine);
 
-		if ($engine === CodeCoverage\Collector::ENGINE_XDEBUG && version_compare($version, '3.0.0', '>=')) {
+		if ($engine === CodeCoverage\Collector::EngineXdebug && version_compare($version, '3.0.0', '>=')) {
 			$runner->addPhpIniOption('xdebug.mode', ltrim(ini_get('xdebug.mode') . ',coverage', ','));
 		}
 
-		if ($engine === CodeCoverage\Collector::ENGINE_PCOV && count($this->options['--coverage-src'])) {
+		if ($engine === CodeCoverage\Collector::EnginePcov && count($this->options['--coverage-src'])) {
 			$runner->addPhpIniOption('pcov.directory', Helpers::findCommonDirectory($this->options['--coverage-src']));
 		}
 
@@ -292,20 +325,37 @@ XX
 	}
 
 
-	private function finishCodeCoverage(string $file): void
+	/**
+	 * Generates the coverage report; returns false when it cannot be generated.
+	 */
+	private function finishCodeCoverage(string $file): bool
 	{
-		if (!in_array($this->stdoutFormat, ['none', 'tap', 'junit'], true)) {
+		// stdout with a machine-readable format must contain nothing else
+		$quiet = in_array($this->stdoutFormat, ['none', 'tap', 'junit'], true);
+		if (!$quiet) {
 			echo 'Generating code coverage report... ';
 		}
+
 		if (filesize($file) === 0) {
-			echo 'failed. Coverage file is empty. Do you call Tester\Environment::setup() in tests?' . "\n";
-			return;
+			$message = 'Coverage file is empty. Do you call Tester\Environment::setup() in tests?';
+			if ($quiet) {
+				file_put_contents('php://stderr', "Error: $message\n");
+			} else {
+				echo "failed. $message\n";
+			}
+
+			return false;
 		}
+
 		$generator = pathinfo($file, PATHINFO_EXTENSION) === 'xml'
 			? new CodeCoverage\Generators\CloverXMLGenerator($file, $this->options['--coverage-src'])
 			: new CodeCoverage\Generators\HtmlGenerator($file, $this->options['--coverage-src']);
 		$generator->render($file);
-		echo round($generator->getCoveredPercent()) . "% covered\n";
+		if (!$quiet) {
+			echo round($generator->getCoveredPercent()) . "% covered\n";
+		}
+
+		return true;
 	}
 
 
@@ -313,15 +363,17 @@ XX
 	{
 		$prev = [];
 		$counter = 0;
+		$time = time();
 		while (true) {
 			$state = [];
 			foreach ($this->options['--watch'] as $directory) {
 				foreach (new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($directory)) as $file) {
-					if (substr($file->getExtension(), 0, 3) === 'php' && substr($file->getBasename(), 0, 1) !== '.') {
+					if (str_starts_with($file->getExtension(), 'php') && !str_starts_with($file->getBasename(), '.')) {
 						$state[(string) $file] = @filemtime((string) $file); // @ file could be deleted in the meantime
 					}
 				}
 			}
+
 			if ($state !== $prev) {
 				$prev = $state;
 				try {
@@ -329,6 +381,7 @@ XX
 				} catch (\ErrorException $e) {
 					$this->displayException($e);
 				}
+
 				echo "\n";
 				$time = time();
 			}
@@ -341,7 +394,12 @@ XX
 			} else {
 				$idle .= ' sec';
 			}
-			echo 'Watching ' . implode(', ', $this->options['--watch']) . " (idle for $idle) " . str_repeat('.', ++$counter % 5) . "    \r";
+
+			echo 'Watching '
+				. implode(', ', $this->options['--watch'])
+				. " (idle for $idle) "
+				. str_repeat('.', ++$counter % 5)
+				. Ansi::clearLine();
 			sleep(2);
 		}
 	}
@@ -356,11 +414,15 @@ XX
 			if (($severity & error_reporting()) === $severity) {
 				throw new \ErrorException($message, 0, $severity, $file, $line);
 			}
+
 			return false;
 		});
 
 		set_exception_handler(function (\Throwable $e) {
-			$this->displayException($e);
+			if (!$e instanceof InterruptException) {
+				$this->displayException($e);
+			}
+
 			exit(2);
 		});
 	}
@@ -371,7 +433,24 @@ XX
 		echo "\n";
 		echo $this->debugMode
 			? Dumper::dumpException($e)
-			: Dumper::color('white/red', 'Error: ' . $e->getMessage());
+			: Ansi::colorize('Error: ' . $e->getMessage(), 'white/red');
 		echo "\n";
+	}
+
+
+	private function installInterruptHandler(): void
+	{
+		if (function_exists('pcntl_signal')) {
+			pcntl_signal(SIGINT, function (): void {
+				pcntl_signal(SIGINT, SIG_DFL);
+				throw new InterruptException;
+			});
+			pcntl_async_signals(true);
+
+		} elseif (function_exists('sapi_windows_set_ctrl_handler') && PHP_SAPI === 'cli') {
+			sapi_windows_set_ctrl_handler(function (): void {
+				throw new InterruptException;
+			});
+		}
 	}
 }

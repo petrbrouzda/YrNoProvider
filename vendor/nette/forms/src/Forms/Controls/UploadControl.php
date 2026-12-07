@@ -1,11 +1,9 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
-
-declare(strict_types=1);
 
 namespace Nette\Forms\Controls;
 
@@ -13,6 +11,9 @@ use Nette;
 use Nette\Forms;
 use Nette\Forms\Form;
 use Nette\Http\FileUpload;
+use Nette\Utils\Arrays;
+use Stringable;
+use function ini_get, is_array;
 
 
 /**
@@ -21,26 +22,32 @@ use Nette\Http\FileUpload;
 class UploadControl extends BaseControl
 {
 	/** validation rule */
-	public const VALID = ':uploadControlValid';
+	public const Valid = ':uploadControlValid';
+
+	/** @deprecated use UploadControl::Valid */
+	public const VALID = self::Valid;
+
+	private bool $nullable = false;
 
 
-	/**
-	 * @param  string|object  $label
-	 */
-	public function __construct($label = null, bool $multiple = false)
+	public function __construct(string|Stringable|null $label = null, bool $multiple = false)
 	{
 		parent::__construct($label);
 		$this->control->type = 'file';
 		$this->control->multiple = $multiple;
 		$this->setOption('type', 'file');
 		$this->addCondition(true) // not to block the export of rules to JS
-			->addRule([$this, 'isOk'], Forms\Validator::$messages[self::VALID]);
-		$this->addRule(Form::MAX_FILE_SIZE, null, Forms\Helpers::iniGetSize('upload_max_filesize'));
+			->addRule($this->isOk(...), Forms\Validator::$messages[self::Valid]);
+		$this->addRule(Form::MaxFileSize, null, Forms\Helpers::iniGetSize('upload_max_filesize'));
+		if ($multiple) {
+			$this->addRule(Form::MaxLength, 'The maximum allowed number of uploaded files is %d', (int) ini_get('max_file_uploads'));
+		}
 
 		$this->monitor(Form::class, function (Form $form): void {
 			if (!$form->isMethod('post')) {
 				throw new Nette\InvalidStateException('File upload requires method POST.');
 			}
+
 			$form->getElementPrototype()->enctype = 'multipart/form-data';
 		});
 	}
@@ -48,10 +55,7 @@ class UploadControl extends BaseControl
 
 	public function loadHttpData(): void
 	{
-		$this->value = $this->getHttpData(Form::DATA_FILE);
-		if ($this->value === null) {
-			$this->value = new FileUpload(null);
-		}
+		$this->value = $this->getHttpData(Form::DataFile);
 	}
 
 
@@ -65,9 +69,19 @@ class UploadControl extends BaseControl
 	 * @return static
 	 * @internal
 	 */
-	public function setValue($value)
+	public function setValue(mixed $value)
 	{
 		return $this;
+	}
+
+
+	/**
+	 * Returns the uploaded file(s), a dummy FileUpload(null) when nothing was uploaded, or null when nullable is set.
+	 * @return FileUpload|list<FileUpload>|null
+	 */
+	public function getValue(): FileUpload|array|null
+	{
+		return $this->value ?? ($this->nullable ? null : new FileUpload(null));
 	}
 
 
@@ -76,39 +90,68 @@ class UploadControl extends BaseControl
 	 */
 	public function isFilled(): bool
 	{
-		return $this->value instanceof FileUpload
-			? $this->value->getError() !== UPLOAD_ERR_NO_FILE // ignore null object
-			: (bool) $this->value;
+		return (bool) $this->value;
 	}
 
 
 	/**
-	 * Have been all files succesfully uploaded?
+	 * Sets whether getValue() returns null instead of FileUpload with error UPLOAD_ERR_NO_FILE.
 	 */
-	public function isOk(): bool
+	public function setNullable(bool $value = true): static
 	{
-		return $this->value instanceof FileUpload
-			? $this->value->isOk()
-			: $this->value && array_reduce($this->value, function (bool $carry, FileUpload $fileUpload): bool {
-				return $carry && $fileUpload->isOk();
-			}, true);
+		$this->nullable = $value;
+		return $this;
 	}
 
 
-	/** @return static */
-	public function addRule($validator, $errorMessage = null, $arg = null)
+	public function isNullable(): bool
 	{
-		if ($validator === Form::IMAGE) {
-			$this->control->accept = implode(', ', FileUpload::IMAGE_MIME_TYPES);
-		} elseif ($validator === Form::MIME_TYPE) {
+		return $this->nullable;
+	}
+
+
+	/**
+	 * Have been all files successfully uploaded?
+	 * @internal
+	 */
+	public function isOk(): bool
+	{
+		return match (true) {
+			!$this->value => false,
+			is_array($this->value) => Arrays::every($this->value, fn(FileUpload $upload): bool => $upload->isOk()),
+			default => $this->value->isOk(),
+		};
+	}
+
+
+	/**
+	 * @param  (callable(never, never): bool)|string  $validator
+	 * @return static
+	 */
+	public function addRule(
+		callable|string $validator,
+		string|Stringable|null $errorMessage = null,
+		mixed $arg = null,
+	) {
+		if ($validator === Form::Image) {
+			$this->control->accept = implode(', ', Forms\Helpers::getSupportedImages());
+
+		} elseif ($validator === Form::MimeType) {
 			$this->control->accept = implode(', ', (array) $arg);
-		} elseif ($validator === Form::MAX_FILE_SIZE) {
-			if ($arg > Forms\Helpers::iniGetSize('upload_max_filesize')) {
-				$ini = ini_get('upload_max_filesize');
-				trigger_error("Value of MAX_FILE_SIZE ($arg) is greater than value of directive upload_max_filesize ($ini).", E_USER_WARNING);
+
+		} elseif ($validator === Form::MaxFileSize) {
+			if ($arg > ($ini = Forms\Helpers::iniGetSize('upload_max_filesize'))) {
+				trigger_error("Value of MaxFileSize ($arg) is greater than value of directive upload_max_filesize ($ini).", E_USER_WARNING);
+			}
+			$this->getRules()->removeRule($validator);
+
+		} elseif ($validator === Form::MaxLength) {
+			if ($arg > ($ini = ini_get('max_file_uploads'))) {
+				trigger_error("Value of MaxLength ($arg) is greater than value of directive max_file_uploads ($ini).", E_USER_WARNING);
 			}
 			$this->getRules()->removeRule($validator);
 		}
+
 		return parent::addRule($validator, $errorMessage, $arg);
 	}
 }

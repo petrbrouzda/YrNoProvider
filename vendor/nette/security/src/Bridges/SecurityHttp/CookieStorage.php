@@ -1,17 +1,16 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\Bridges\SecurityHttp;
 
 use Nette;
 use Nette\Http;
 use Nette\Security\IIdentity;
+use function is_string, strlen;
 
 
 /**
@@ -19,69 +18,52 @@ use Nette\Security\IIdentity;
  */
 final class CookieStorage implements Nette\Security\UserStorage
 {
-	use Nette\SmartObject;
-
-	private const MIN_LENGTH = 13;
-
-	/** @var Http\IRequest */
-	private $request;
-
-	/** @var Http\IResponse */
-	private $response;
-
-	/** @var string */
-	private $cookieName = 'userid';
-
-	/** @var ?string */
-	private $cookieDomain;
-
-	/** @var string */
-	private $cookieSameSite = 'Lax';
-
-	/** @var ?string */
-	private $cookieExpiration;
+	private const MinLength = 13;
+	private ?string $uid = null;
+	private string $cookieName = 'userid';
+	private ?string $cookieDomain = null;
+	private string $cookieSameSite = 'Lax';
+	private ?string $cookieExpiration = null;
 
 
-	public function __construct(Http\IRequest $request, Http\IResponse $response)
-	{
-		$this->response = $response;
-		$this->request = $request;
+	public function __construct(
+		private readonly Http\IRequest $request,
+		private readonly Http\IResponse $response,
+	) {
 	}
 
 
 	public function saveAuthentication(IIdentity $identity): void
 	{
 		$uid = (string) $identity->getId();
-		if (strlen($uid) < self::MIN_LENGTH) {
+		if (strlen($uid) < self::MinLength) {
 			throw new \LogicException('UID is too short.');
 		}
+
+		$this->uid = $uid;
 		$this->response->setCookie(
-			$this->cookieName,
-			$uid,
-			$this->cookieExpiration,
-			null,
-			$this->cookieDomain
+			$this->cookieName, $uid, $this->cookieExpiration, null, $this->cookieDomain, null, true, $this->cookieSameSite,
 		);
 	}
 
 
 	public function clearAuthentication(bool $clearIdentity): void
 	{
-		$this->response->deleteCookie(
-			$this->cookieName,
-			null,
-			$this->cookieDomain
-		);
+		$this->uid = '';
+		$this->response->deleteCookie($this->cookieName, null, $this->cookieDomain);
 	}
 
 
 	public function getState(): array
 	{
-		$uid = $this->request->getCookie($this->cookieName);
-		$identity = is_string($uid) && strlen($uid) >= self::MIN_LENGTH
-			? new Nette\Security\SimpleIdentity($uid)
-			: null;
-		return [(bool) $identity, $identity, null];
+		if ($this->uid === null) {
+			$uid = $this->request->getCookie($this->cookieName);
+			$this->uid = is_string($uid) && strlen($uid) >= self::MinLength ? $uid : '';
+		}
+
+		return $this->uid
+			? [true, new Nette\Security\TokenIdentity($this->uid), null]
+			: [false, null, null];
 	}
 
 
@@ -91,11 +73,13 @@ final class CookieStorage implements Nette\Security\UserStorage
 	}
 
 
+	/** @param  'Lax'|'Strict'|'None'|null  $sameSite */
 	public function setCookieParameters(
-		string $name = null,
-		string $domain = null,
-		string $sameSite = null
-	) {
+		?string $name = null,
+		?string $domain = null,
+		?string $sameSite = null,
+	): void
+	{
 		$this->cookieName = $name ?? $this->cookieName;
 		$this->cookieDomain = $domain ?? $this->cookieDomain;
 		$this->cookieSameSite = $sameSite ?? $this->cookieSameSite;

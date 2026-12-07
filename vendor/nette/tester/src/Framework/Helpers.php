@@ -1,32 +1,52 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Tester.
  * Copyright (c) 2009 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Tester;
+
+use function count, defined;
 
 
 /**
- * Test helpers.
+ * Utility methods for file I/O, path handling, annotation parsing, and shell escaping.
  */
 class Helpers
 {
 	/**
-	 * Purges directory.
+	 * Reads entire file into a string.
+	 * @throws \Exception
+	 */
+	public static function readFile(string $file): string
+	{
+		$content = @file_get_contents($file); // @ is escalated to exception
+		if ($content === false) {
+			throw new \Exception("Unable to read file '$file'.");
+		}
+
+		return $content;
+	}
+
+
+	/**
+	 * Creates directory if it does not exist and deletes all its contents.
 	 */
 	public static function purge(string $dir): void
 	{
-		if (preg_match('#^(\w:)?[/\\\\]?$#', $dir)) {
+		if (self::isRootPath($dir)) {
 			throw new \InvalidArgumentException('Directory must not be an empty string or root path.');
 		}
+
 		if (!is_dir($dir)) {
 			mkdir($dir);
 		}
-		foreach (new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($dir, \RecursiveDirectoryIterator::SKIP_DOTS), \RecursiveIteratorIterator::CHILD_FIRST) as $entry) {
+
+		foreach (new \RecursiveIteratorIterator(
+			new \RecursiveDirectoryIterator($dir, \RecursiveDirectoryIterator::SKIP_DOTS),
+			\RecursiveIteratorIterator::CHILD_FIRST,
+		) as $entry) {
 			if ($entry->isDir()) {
 				rmdir((string) $entry);
 			} else {
@@ -37,8 +57,20 @@ class Helpers
 
 
 	/**
-	 * Find common directory for given paths. All files or directories must exist.
-	 * @return string  Empty when not found. Slash and back slash chars normalized to DIRECTORY_SEPARATOR.
+	 * Checks whether the path is empty or refers to a root directory, also after resolving '..' and symbolic links.
+	 */
+	private static function isRootPath(string $path): bool
+	{
+		$real = realpath($path);
+		return preg_match('#^(\w:)?[/\\\]?$#D', $path)
+			|| ($real !== false && preg_match('#^(\w:)?[/\\\]?$#D', $real));
+	}
+
+
+	/**
+	 * Finds the common ancestor directory of the given paths. All paths must exist.
+	 * @param  string[]  $paths
+	 * @return string  empty string when not found; separators normalized to DIRECTORY_SEPARATOR
 	 * @internal
 	 */
 	public static function findCommonDirectory(array $paths): string
@@ -50,6 +82,7 @@ class Helpers
 			} elseif ($real === false) {
 				throw new \RuntimeException("File or directory '$s' does not exist.");
 			}
+
 			return explode(DIRECTORY_SEPARATOR, $real);
 		}, $paths);
 
@@ -61,13 +94,15 @@ class Helpers
 				}
 			}
 		}
+
 		$common = implode(DIRECTORY_SEPARATOR, array_slice($first, 0, $i));
 		return is_dir($common) ? $common : dirname($common);
 	}
 
 
 	/**
-	 * Parse phpDoc comment.
+	 * Parses the first docblock in a string into an array of annotation values.
+	 * @return array<string|string[]>  annotation name => value(s)
 	 * @internal
 	 */
 	public static function parseDocComment(string $s): array
@@ -76,18 +111,23 @@ class Helpers
 		if (!preg_match('#^/\*\*(.*?)\*/#ms', $s, $content)) {
 			return [];
 		}
-		if (preg_match('#^[ \t\*]*+([^\s@].*)#mi', $content[1], $matches)) {
+
+		if (preg_match('#^[ \t*]*+([^\s@].*)#mi', $content[1], $matches)) {
 			$options[0] = trim($matches[1]);
 		}
-		preg_match_all('#^[ \t\*]*@(\w+)([^\w\r\n].*)?#mi', $content[1], $matches, PREG_SET_ORDER);
+
+		preg_match_all('#^[ \t*]*@(\w+)([^\w\r\n].*)?#mi', $content[1], $matches, PREG_SET_ORDER);
 		foreach ($matches as $match) {
-			$ref = &$options[strtolower($match[1])];
-			if (isset($ref)) {
-				$ref = (array) $ref;
-				$ref = &$ref[];
+			$name = strtolower($match[1]);
+			$value = isset($match[2]) ? trim($match[2]) : '';
+			if (isset($options[$name])) {
+				$options[$name] = (array) $options[$name];
+				$options[$name][] = $value;
+			} else {
+				$options[$name] = $value;
 			}
-			$ref = isset($match[2]) ? trim($match[2]) : '';
 		}
+
 		return $options;
 	}
 
@@ -97,18 +137,19 @@ class Helpers
 	 */
 	public static function errorTypeToString(int $type): string
 	{
-		$consts = get_defined_constants(true);
+		$consts = get_defined_constants(categorize: true);
 		foreach ($consts['Core'] as $name => $val) {
-			if ($type === $val && substr($name, 0, 2) === 'E_') {
+			if ($type === $val && str_starts_with($name, 'E_')) {
 				return $name;
 			}
 		}
+
 		return 'Unknown error';
 	}
 
 
 	/**
-	 * Escape a string to be used as a shell argument.
+	 * Escapes a string for safe use as a shell argument.
 	 * @internal
 	 */
 	public static function escapeArg(string $s): string
@@ -120,5 +161,24 @@ class Helpers
 		return defined('PHP_WINDOWS_VERSION_BUILD')
 			? '"' . str_replace('"', '""', $s) . '"'
 			: escapeshellarg($s);
+	}
+
+
+	/**
+	 * @internal
+	 */
+	public static function prepareTempDir(string $path): string
+	{
+		$real = realpath($path);
+		if ($real === false || !is_dir($real) || !is_writable($real)) {
+			throw new \RuntimeException("Path '$path' is not a writable directory.");
+		}
+
+		$path = $real . DIRECTORY_SEPARATOR . 'Tester';
+		if (!is_dir($path) && @mkdir($path) === false && !is_dir($path)) {  // @ - directory may exist
+			throw new \RuntimeException("Cannot create '$path' directory.");
+		}
+
+		return $path;
 	}
 }

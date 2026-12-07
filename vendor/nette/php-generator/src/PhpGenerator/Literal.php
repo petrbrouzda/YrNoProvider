@@ -1,31 +1,34 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\PhpGenerator;
 
 
 /**
- * PHP literal value.
+ * Raw PHP expression written to output as-is without escaping.
+ * Supports Dumper-style placeholders when created with arguments.
  */
 class Literal
 {
-	/** @var string */
-	private $value;
-
-	/** @var ?array */
-	private $args;
-
-
-	public function __construct(string $value, ?array $args = null)
+	/**
+	 * Creates a literal representing a `new ClassName(...)` expression with named arguments.
+	 * @param  mixed[]  $args
+	 */
+	public static function new(string $class, array $args = []): self
 	{
-		$this->value = $value;
-		$this->args = $args;
+		return new self('new ' . $class . '(...?:)', [$args]);
+	}
+
+
+	public function __construct(
+		private readonly string $value,
+		/** @var ?mixed[] */
+		private readonly ?array $args = null,
+	) {
 	}
 
 

@@ -1,130 +1,119 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\DI\Definitions;
 
 use Nette;
-use Nette\DI\ServiceCreationException;
+use Nette\DI\{Definition, ServiceCreationException};
+use Nette\Utils\Strings;
+use function count, is_string;
 
 
 /**
  * Definition of standard service.
  *
- * @property string|null $class
+ * @property ?string $class
  * @property Statement $factory
  * @property Statement[] $setup
  */
 final class ServiceDefinition extends Definition
 {
-	/** @var Statement */
-	private $factory;
+	use Nette\SmartObject;
+
+	public ?bool $lazy = null;
+	private Statement $creator;
 
 	/** @var Statement[] */
-	private $setup = [];
+	private array $setup = [];
 
 
 	public function __construct()
 	{
-		$this->factory = new Statement(null);
+		$this->creator = new Statement(null);
 	}
 
 
-	/** @deprecated Use setType() */
-	public function setClass(?string $type)
-	{
-		$this->setType($type);
-		if (func_num_args() > 1) {
-			trigger_error(sprintf('Service %s: %s() second parameter $args is deprecated, use setFactory()', $this->getName(), __METHOD__), E_USER_DEPRECATED);
-			if ($args = func_get_arg(1)) {
-				$this->setFactory($type, $args);
-			}
-		}
-
-		return $this;
-	}
-
-
-	/** @return static */
-	public function setType(?string $type)
+	public function setType(?string $type): static
 	{
 		return parent::setType($type);
 	}
 
 
 	/**
-	 * @param  string|array|Definition|Reference|Statement  $factory
-	 * @return static
+	 * Alias for setCreator()
+	 * @param  string|array{string|Definition|Reference|Statement, string}|Definition|Reference|Statement  $factory
+	 * @param  array<mixed>  $args
 	 */
-	public function setFactory($factory, array $args = [])
+	public function setFactory(string|array|Definition|Reference|Statement $factory, array $args = []): static
 	{
 		return $this->setCreator($factory, $args);
 	}
 
 
+	/**
+	 * Alias for getCreator()
+	 */
 	public function getFactory(): Statement
 	{
-		return $this->getCreator();
+		return $this->creator;
 	}
 
 
 	/**
-	 * @param  string|array|Definition|Reference|Statement  $factory
-	 * @return static
+	 * @param  string|array{string|Definition|Reference|Statement, string}|Definition|Reference|Statement  $creator
+	 * @param  array<mixed>  $args
 	 */
-	public function setCreator($factory, array $args = [])
+	public function setCreator(string|array|Definition|Reference|Statement $creator, array $args = []): static
 	{
-		$this->factory = $factory instanceof Statement
-			? $factory
-			: new Statement($factory, $args);
+		$this->creator = $creator instanceof Statement
+			? $creator
+			: new Statement($creator, $args);
 		return $this;
 	}
 
 
 	public function getCreator(): Statement
 	{
-		return $this->factory;
+		return $this->creator;
 	}
 
 
-	/** @return string|array|Definition|Reference|null */
-	public function getEntity()
+	/** @return string|array{string|Definition|Reference|Statement, string}|Definition|Reference|null */
+	public function getEntity(): string|array|Definition|Reference|null
 	{
-		return $this->factory->getEntity();
+		return $this->creator->getEntity();
 	}
 
 
-	/** @return static */
-	public function setArguments(array $args = [])
+	/** @param  array<mixed>  $args */
+	public function setArguments(array $args = []): static
 	{
-		$this->factory->arguments = $args;
+		$this->creator->arguments = $args;
 		return $this;
 	}
 
 
-	/** @return static */
-	public function setArgument($key, $value)
+	public function setArgument(int|string $key, mixed $value): static
 	{
-		$this->factory->arguments[$key] = $value;
+		$this->creator->arguments[$key] = $value;
 		return $this;
 	}
 
 
 	/**
 	 * @param  Statement[]  $setup
-	 * @return static
 	 */
-	public function setSetup(array $setup)
+	public function setSetup(array $setup): static
 	{
-		foreach ($setup as $v) {
-			if (!$v instanceof Statement) {
+		foreach ($setup as &$entity) {
+			if (!$entity instanceof Statement) {
 				throw new Nette\InvalidArgumentException('Argument must be Nette\DI\Definitions\Statement[].');
 			}
+			$entity = $this->prependSelf($entity);
 		}
 
 		$this->setup = $setup;
@@ -140,70 +129,36 @@ final class ServiceDefinition extends Definition
 
 
 	/**
-	 * @param  string|array|Definition|Reference|Statement  $entity
-	 * @return static
+	 * @param  string|array{string|Definition|Reference|Statement, string}|Definition|Reference|Statement  $entity
+	 * @param  array<mixed>  $args
 	 */
-	public function addSetup($entity, array $args = [])
+	public function addSetup(string|array|Definition|Reference|Statement $entity, array $args = []): static
 	{
-		$this->setup[] = $entity instanceof Statement
+		$entity = $entity instanceof Statement
 			? $entity
 			: new Statement($entity, $args);
+		$this->setup[] = $this->prependSelf($entity);
 		return $this;
-	}
-
-
-	/** @deprecated */
-	public function setParameters(array $params)
-	{
-		throw new Nette\DeprecatedException(sprintf('Service %s: %s() is deprecated.', $this->getName(), __METHOD__));
-	}
-
-
-	/** @deprecated */
-	public function getParameters(): array
-	{
-		trigger_error(sprintf('Service %s: %s() is deprecated.', $this->getName(), __METHOD__), E_USER_DEPRECATED);
-		return [];
-	}
-
-
-	/** @deprecated use $builder->addImportedDefinition(...) */
-	public function setDynamic(): void
-	{
-		throw new Nette\DeprecatedException(sprintf('Service %s: %s() is deprecated, use $builder->addImportedDefinition(...)', $this->getName(), __METHOD__));
-	}
-
-
-	/** @deprecated use $builder->addFactoryDefinition(...) or addAccessorDefinition(...) */
-	public function setImplement(): void
-	{
-		throw new Nette\DeprecatedException(sprintf('Service %s: %s() is deprecated, use $builder->addFactoryDefinition(...)', $this->getName(), __METHOD__));
-	}
-
-
-	/** @deprecated use addTag('nette.inject') */
-	public function setInject(bool $state = true)
-	{
-		trigger_error(sprintf('Service %s: %s() is deprecated, use addTag(Nette\DI\Extensions\InjectExtension::TAG_INJECT)', $this->getName(), __METHOD__), E_USER_DEPRECATED);
-		return $this->addTag(Nette\DI\Extensions\InjectExtension::TAG_INJECT, $state);
 	}
 
 
 	public function resolveType(Nette\DI\Resolver $resolver): void
 	{
 		if (!$this->getEntity()) {
-			if (!$this->getType()) {
+			$type = $this->getType();
+			if (!$type) {
 				throw new ServiceCreationException('Factory and type are missing in definition of service.');
 			}
 
-			$this->setFactory($this->getType(), $this->factory->arguments ?? []);
+			$this->setCreator($type, $this->creator->arguments);
 
 		} elseif (!$this->getType()) {
-			$type = $resolver->resolveEntityType($this->factory);
+			$type = $resolver->resolveEntityType($this->creator);
 			if (!$type) {
 				throw new ServiceCreationException('Unknown service type, specify it or declare return type of factory method.');
 			}
 
+			assert(class_exists($type) || interface_exists($type));
 			$this->setType($type);
 			$resolver->addDependency(new \ReflectionClass($type));
 		}
@@ -217,50 +172,68 @@ final class ServiceDefinition extends Definition
 
 	public function complete(Nette\DI\Resolver $resolver): void
 	{
-		$entity = $this->factory->getEntity();
-		if ($entity instanceof Reference && !$this->factory->arguments && !$this->setup) {
+		$entity = $this->creator->getEntity();
+		if ($entity instanceof Reference && !$this->creator->arguments && !$this->setup) {
 			$ref = $resolver->normalizeReference($entity);
-			$this->setFactory([new Reference(Nette\DI\ContainerBuilder::THIS_CONTAINER), 'getService'], [$ref->getValue()]);
+			$this->setCreator([new Reference(Nette\DI\ContainerBuilder::ThisContainer), 'getService'], [$ref->getValue()]);
 		}
 
-		$this->factory = $resolver->completeStatement($this->factory);
+		$this->creator = $resolver->completeStatement($this->creator);
 
 		foreach ($this->setup as &$setup) {
-			if (
-				is_string($setup->getEntity())
-				&& strpbrk($setup->getEntity(), ':@?\\') === false
-			) { // auto-prepend @self
-				$setup = new Statement([new Reference(Reference::SELF), $setup->getEntity()], $setup->arguments);
-			}
-
-			$setup = $resolver->completeStatement($setup, true);
+			$setup = $resolver->completeStatement($setup, currentServiceAllowed: true);
 		}
+	}
+
+
+	private function prependSelf(Statement $setup): Statement
+	{
+		return is_string($setup->getEntity()) && strpbrk($setup->getEntity(), ':@?\\') === false
+			? new Statement([new Reference(Reference::Self), $setup->getEntity()], $setup->arguments)
+			: $setup;
 	}
 
 
 	public function generateMethod(Nette\PhpGenerator\Method $method, Nette\DI\PhpGenerator $generator): void
 	{
-		$entity = $this->factory->getEntity();
-		$code = $generator->formatStatement($this->factory) . ";\n";
-		if (!$this->setup) {
-			$method->setBody('return ' . $code);
-			return;
+		$lines = [];
+		foreach ([$this->creator, ...$this->setup] as $stmt) {
+			$lines[] = $generator->formatStatement($stmt) . ";\n";
 		}
 
-		$code = '$service = ' . $code;
-		foreach ($this->setup as $setup) {
-			$code .= $generator->formatStatement($setup) . ";\n";
-		}
+		if ($this->canBeLazy() && !preg_grep('#func_get_arg|func_num_args#i', $lines)) { // latteFactory workaround
+			$class = $this->creator->getEntity();
+			assert(is_string($class) && class_exists($class)); // canBeLazy() guarantees this
+			$lines[0] = (new \ReflectionClass($class))->hasMethod('__construct')
+				? $generator->formatPhp("\$service->__construct(...?:);\n", [$this->creator->arguments])
+				: '';
+			$method->setBody("return new ReflectionClass($class::class)->newLazyGhost(function (\$service) {\n"
+				. Strings::indent(implode('', $lines))
+				. '});');
 
-		$code .= 'return $service;';
-		$method->setBody($code);
+		} elseif (count($lines) === 1) {
+			$method->setBody('return ' . $lines[0]);
+
+		} else {
+			$method->setBody('$service = ' . implode('', $lines) . 'return $service;');
+		}
+	}
+
+
+	private function canBeLazy(): bool
+	{
+		return $this->lazy
+			&& is_string($class = $this->creator->getEntity())
+			&& ($this->creator->arguments || $this->setup)
+			&& ($ancestor = ($tmp = class_parents($class)) ? array_pop($tmp) : $class)
+			&& !(new \ReflectionClass($ancestor))->isInternal();
 	}
 
 
 	public function __clone()
 	{
 		parent::__clone();
-		$this->factory = unserialize(serialize($this->factory));
+		$this->creator = unserialize(serialize($this->creator));
 		$this->setup = unserialize(serialize($this->setup));
 	}
 }

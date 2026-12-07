@@ -1,68 +1,60 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\Security;
-
-use Nette;
 
 
 /**
- * Trivial implementation of Authenticator.
+ * Trivial implementation of Authenticator. Passwords may be stored in plain text
+ * or as crypt-format hashes (e.g. from password_hash()); the format is detected automatically.
  */
 class SimpleAuthenticator implements Authenticator
 {
-	use Nette\SmartObject;
-
-	/** @var array */
-	private $userlist;
-
-	/** @var array */
-	private $usersRoles;
-
-	/** @var array */
-	private $usersData;
-
-
-	/**
-	 * @param  array  $userlist list of pairs username => password
-	 * @param  array  $usersRoles list of pairs username => role[]
-	 * @param  array  $usersData list of pairs username => mixed[]
-	 */
-	public function __construct(array $userlist, array $usersRoles = [], array $usersData = [])
-	{
-		$this->userlist = $userlist;
-		$this->usersRoles = $usersRoles;
-		$this->usersData = $usersData;
+	public function __construct(
+		/** @var array<string, string>  username => password or crypt-format hash */
+		#[\SensitiveParameter]
+		private readonly array $passwords,
+		/** @var array<string, string|list<string>|null> */
+		private readonly array $roles = [],
+		/** @var array<string, array<string, mixed>> */
+		private readonly array $data = [],
+	) {
 	}
 
 
 	/**
-	 * Performs an authentication against e.g. database.
-	 * and returns IIdentity on success or throws AuthenticationException
+	 * Authenticates against the in-memory list of users (case-insensitive username).
 	 * @throws AuthenticationException
 	 */
-	public function authenticate(/*string*/ $username, string $password = null): IIdentity
+	public function authenticate(
+		string $username,
+		#[\SensitiveParameter]
+		string $password,
+	): IIdentity
 	{
-		if (is_array($username)) {
-			[$username, $password] = $username; // back compatibility
-			trigger_error(__METHOD__ . '() now accepts arguments (string $username, string $password).', E_USER_DEPRECATED);
-		}
-
-		foreach ($this->userlist as $name => $pass) {
+		foreach ($this->passwords as $name => $pass) {
 			if (strcasecmp($name, $username) === 0) {
-				if ((string) $pass === (string) $password) {
-					return new SimpleIdentity($name, $this->usersRoles[$name] ?? null, $this->usersData[$name] ?? []);
+				if ($this->verifyPassword($password, $pass)) {
+					return new SimpleIdentity($name, $this->roles[$name] ?? null, $this->data[$name] ?? []);
 				} else {
-					throw new AuthenticationException('Invalid password.', self::INVALID_CREDENTIAL);
+					throw new AuthenticationException('Invalid password.', self::InvalidCredential);
 				}
 			}
 		}
-		throw new AuthenticationException("User '$username' not found.", self::IDENTITY_NOT_FOUND);
+
+		throw new AuthenticationException("User '$username' not found.", self::IdentityNotFound);
+	}
+
+
+	protected function verifyPassword(string $password, string $passOrHash): bool
+	{
+		// the crypt-format '$ident$' prefix + length marks a hash; unknown algorithms fail closed in password_verify()
+		return preg_match('~^\$[^$]+\$.{20,}~', $passOrHash)
+			? password_verify($password, $passOrHash)
+			: hash_equals($passOrHash, $password);
 	}
 }

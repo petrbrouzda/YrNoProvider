@@ -1,13 +1,13 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Tester.
  * Copyright (c) 2009 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Tester;
+
+use function array_slice, func_get_args;
 
 
 /**
@@ -16,7 +16,7 @@ namespace Tester;
  */
 class FileMutator
 {
-	private const PROTOCOL = 'file';
+	private const Protocol = 'file';
 
 	/** @var resource|null */
 	public $context;
@@ -25,14 +25,14 @@ class FileMutator
 	private $handle;
 
 	/** @var callable[] */
-	private static $mutators = [];
+	private static array $mutators = [];
 
 
 	public static function addMutator(callable $mutator): void
 	{
 		self::$mutators[] = $mutator;
-		stream_wrapper_unregister(self::PROTOCOL);
-		stream_wrapper_register(self::PROTOCOL, self::class);
+		stream_wrapper_unregister(self::Protocol);
+		stream_wrapper_register(self::Protocol, self::class);
 	}
 
 
@@ -122,19 +122,13 @@ class FileMutator
 
 	public function stream_metadata(string $path, int $option, $value): bool
 	{
-		switch ($option) {
-			case STREAM_META_TOUCH:
-				return $this->native('touch', $path, $value[0] ?? time(), $value[1] ?? time());
-			case STREAM_META_OWNER_NAME:
-			case STREAM_META_OWNER:
-				return $this->native('chown', $path, $value);
-			case STREAM_META_GROUP_NAME:
-			case STREAM_META_GROUP:
-				return $this->native('chgrp', $path, $value);
-			case STREAM_META_ACCESS:
-				return $this->native('chmod', $path, $value);
-		}
-		return false;
+		return match ($option) {
+			STREAM_META_TOUCH => $this->native('touch', $path, $value[0] ?? time(), $value[1] ?? time()),
+			STREAM_META_OWNER_NAME, STREAM_META_OWNER => $this->native('chown', $path, $value),
+			STREAM_META_GROUP_NAME, STREAM_META_GROUP => $this->native('chgrp', $path, $value),
+			STREAM_META_ACCESS => $this->native('chmod', $path, $value),
+			default => false,
+		};
 	}
 
 
@@ -149,6 +143,7 @@ class FileMutator
 				foreach (self::$mutators as $mutator) {
 					$content = $mutator($content);
 				}
+
 				$this->handle = tmpfile();
 				$this->native('fwrite', $this->handle, $content);
 				$this->native('fseek', $this->handle, 0);
@@ -215,19 +210,19 @@ class FileMutator
 	{
 		$func = $flags & STREAM_URL_STAT_LINK ? 'lstat' : 'stat';
 		return $flags & STREAM_URL_STAT_QUIET
-			? @$this->native($func, $path)
+			? @$this->native($func, $path) // @ STREAM_URL_STAT_QUIET asks for no warning
 			: $this->native($func, $path);
 	}
 
 
 	private function native(string $func)
 	{
-		stream_wrapper_restore(self::PROTOCOL);
+		stream_wrapper_restore(self::Protocol);
 		try {
 			return $func(...array_slice(func_get_args(), 1));
 		} finally {
-			stream_wrapper_unregister(self::PROTOCOL);
-			stream_wrapper_register(self::PROTOCOL, self::class);
+			stream_wrapper_unregister(self::Protocol);
+			stream_wrapper_register(self::Protocol, self::class);
 		}
 	}
 }

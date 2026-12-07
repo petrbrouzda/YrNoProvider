@@ -1,99 +1,159 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\Routing;
 
 use Nette;
 use Nette\Utils\Strings;
-use function array_key_exists, is_array, count, strlen;
+use function array_key_exists, count, ini_get, is_array, is_object, is_scalar, is_string, strlen;
 
 
 /**
- * The bidirectional route is responsible for mapping
- * HTTP request to an array for dispatch and vice-versa.
+ * Bidirectional route mapping between HTTP requests and parameter arrays using a URL mask.
  */
 class Route implements Router
 {
-	use Nette\SmartObject;
-
-	/** key used in metadata {@link Route::__construct} */
+	/** key used in metadata */
 	public const
-		VALUE = 'value',
-		PATTERN = 'pattern',
-		FILTER_IN = 'filterIn',
-		FILTER_OUT = 'filterOut',
-		FILTER_TABLE = 'filterTable',
-		FILTER_STRICT = 'filterStrict';
+		Value = 'value',
+		Pattern = 'pattern',
+		FilterIn = 'filterIn',
+		FilterOut = 'filterOut',
+		FilterTable = 'filterTable',
+		FilterStrict = 'filterStrict';
+
+	/** @deprecated use Route::Value */
+	public const VALUE = self::Value;
+
+	/** @deprecated use Route::Pattern */
+	public const PATTERN = self::Pattern;
+
+	/** @deprecated use Route::FilterIn */
+	public const FILTER_IN = self::FilterIn;
+
+	/** @deprecated use Route::FilterOut */
+	public const FILTER_OUT = self::FilterOut;
+
+	/** @deprecated use Route::FilterTable */
+	public const FILTER_TABLE = self::FilterTable;
+
+	/** @deprecated use Route::FilterStrict */
+	public const FILTER_STRICT = self::FilterStrict;
 
 	/** key used in metadata */
 	private const
-		DEFAULT = 'defOut',
-		FIXITY = 'fixity',
-		FILTER_TABLE_OUT = 'filterTO';
+		Default = 'defOut',
+		Fixity = 'fixity',
+		FilterTableOut = 'filterTO';
 
 	/** url type */
 	private const
-		HOST = 1,
-		PATH = 2,
-		RELATIVE = 3;
+		Host = 1,
+		Path = 2,
+		Relative = 3;
 
 	/** fixity types - has default value and is: */
 	private const
-		IN_QUERY = 0,
-		IN_PATH = 1, // in brackets is default value = null
-		CONSTANT = 2;
+		InQuery = 0,
+		InPath = 1, // in brackets is default value = null
+		Constant = 2;
 
-	/** @var array */
-	protected $defaultMeta = [
+	/** @var array<string, array<string, mixed>> */
+	protected array $defaultMeta = [
 		'#' => [ // default style for path parameters
-			self::PATTERN => '[^/]+',
-			self::FILTER_OUT => [self::class, 'param2path'],
+			self::Pattern => '[^/]+',
+			self::FilterOut => [self::class, 'param2path'],
 		],
 	];
 
-	/** @var string */
-	private $mask;
+	/** @var list<string> */
+	private array $sequence;
 
-	/** @var array */
-	private $sequence;
+	/** regular expression pattern */
+	private string $re;
 
-	/** @var string  regular expression pattern */
-	private $re;
+	/** @var array<string, string> parameter aliases in regular expression */
+	private array $aliases = [];
 
-	/** @var string[]  parameter aliases in regular expression */
-	private $aliases;
+	/** @var array<string, array<string, mixed>> of [value & fixity, filterIn, filterOut] */
+	private array $metadata = [];
 
-	/** @var array of [value & fixity, filterIn, filterOut] */
-	private $metadata = [];
+	/** @var array<string, string> */
+	private array $xlat = [];
 
-	/** @var array  */
-	private $xlat;
+	/** Host, Path, Relative */
+	private int $type;
 
-	/** @var int HOST, PATH, RELATIVE */
-	private $type;
-
-	/** @var string  http | https */
-	private $scheme;
+	/** http | https */
+	private string $scheme = '';
 
 
 	/**
-	 * @param  string  $mask  e.g. '<presenter>/<action>/<id \d{1,3}>'
+	 * @param array<string, mixed>  $metadata default values or metadata
 	 */
-	public function __construct(string $mask, array $metadata = [])
+	public function __construct(
+		/** e.g. '<presenter>/<action>/<id \d{1,3}>' */
+		private string $mask,
+		array $metadata = [],
+	) {
+		$this->metadata = $this->normalizeMetadata($metadata);
+		$this->parseMask($this->detectMaskType());
+	}
+
+
+	public function getMask(): string
 	{
-		$this->setMask($mask, $metadata);
+		return $this->mask;
 	}
 
 
 	/**
-	 * Maps HTTP request to an array.
+	 * @internal
+	 * @return array<string, array<string, mixed>>
 	 */
+	protected function getMetadata(): array
+	{
+		return $this->metadata;
+	}
+
+
+	/** @return array<string, mixed> */
+	public function getDefaults(): array
+	{
+		$defaults = [];
+		foreach ($this->metadata as $name => $meta) {
+			if (isset($meta[self::Fixity])) {
+				$defaults[$name] = $meta[self::Value];
+			}
+		}
+
+		return $defaults;
+	}
+
+
+	/**
+	 * Returns parameters that must have a specific fixed value for the route to match.
+	 * @internal
+	 * @return array<string, mixed>
+	 */
+	public function getConstantParameters(): array
+	{
+		$res = [];
+		foreach ($this->metadata as $name => $meta) {
+			if (isset($meta[self::Fixity]) && $meta[self::Fixity] === self::Constant) {
+				$res[$name] = $meta[self::Value];
+			}
+		}
+
+		return $res;
+	}
+
+
+	/** @return ?array<string, mixed> */
 	public function match(Nette\Http\IRequest $httpRequest): ?array
 	{
 		// combine with precedence: mask (params in URL-path), fixity, query, (post,) defaults
@@ -102,12 +162,10 @@ class Route implements Router
 		$url = $httpRequest->getUrl();
 		$re = $this->re;
 
-		if ($this->type === self::HOST) {
+		if ($this->type === self::Host) {
 			$host = $url->getHost();
 			$path = '//' . $host . $url->getPath();
-			$parts = ip2long($host)
-				? [$host]
-				: array_reverse(explode('.', $host));
+			$parts = self::hostParts($host);
 			$re = strtr($re, [
 				'/%basePath%/' => preg_quote($url->getBasePath(), '#'),
 				'%tld%' => preg_quote($parts[0], '#'),
@@ -116,24 +174,25 @@ class Route implements Router
 				'%host%' => preg_quote($host, '#'),
 			]);
 
-		} elseif ($this->type === self::RELATIVE) {
+		} elseif ($this->type === self::Relative) {
 			$basePath = $url->getBasePath();
-			if (strncmp($url->getPath(), $basePath, strlen($basePath)) !== 0) {
+			if (!str_starts_with($url->getPath(), $basePath)) {
 				return null;
 			}
+
 			$path = substr($url->getPath(), strlen($basePath));
 
 		} else {
 			$path = $url->getPath();
 		}
 
-		if ($path !== '') {
-			$path = rtrim(rawurldecode($path), '/') . '/';
+		$path = rawurldecode($path);
+		if ($path !== '' && $path[-1] !== '/') {
+			$path .= '/';
 		}
 
 		if (!$matches = Strings::match($path, $re)) {
-			// stop, not matched
-			return null;
+			return null; // stop, not matched
 		}
 
 		// assigns matched values to parameters
@@ -144,48 +203,40 @@ class Route implements Router
 			}
 		}
 
-
 		// 2) CONSTANT FIXITY
 		foreach ($this->metadata as $name => $meta) {
-			if (!isset($params[$name]) && isset($meta[self::FIXITY]) && $meta[self::FIXITY] !== self::IN_QUERY) {
+			if (!isset($params[$name]) && isset($meta[self::Fixity]) && $meta[self::Fixity] !== self::InQuery) {
 				$params[$name] = null; // cannot be overwriten in 3) and detected by isset() in 4)
 			}
 		}
 
-
 		// 3) QUERY
-		if ($this->xlat) {
-			$params += self::renameKeys($httpRequest->getQuery(), array_flip($this->xlat));
-		} else {
-			$params += $httpRequest->getQuery();
-		}
-
+		$params += self::renameKeys($httpRequest->getQuery(), array_flip($this->xlat));
 
 		// 4) APPLY FILTERS & FIXITY
 		foreach ($this->metadata as $name => $meta) {
 			if (isset($params[$name])) {
 				if (!is_scalar($params[$name])) {
 					// do nothing
-				} elseif (isset($meta[self::FILTER_TABLE][$params[$name]])) { // applies filterTable only to scalar parameters
-					$params[$name] = $meta[self::FILTER_TABLE][$params[$name]];
+				} elseif (isset($meta[self::FilterTable][$params[$name]])) { // applies filterTable only to scalar parameters
+					$params[$name] = $meta[self::FilterTable][$params[$name]];
 
-				} elseif (isset($meta[self::FILTER_TABLE]) && !empty($meta[self::FILTER_STRICT])) {
+				} elseif (isset($meta[self::FilterTable]) && !empty($meta[self::FilterStrict])) {
 					return null; // rejected by filterTable
 
-				} elseif (isset($meta[self::FILTER_IN])) { // applies filterIn only to scalar parameters
-					$params[$name] = $meta[self::FILTER_IN]((string) $params[$name]);
-					if ($params[$name] === null && !isset($meta[self::FIXITY])) {
+				} elseif (isset($meta[self::FilterIn])) { // applies filterIn only to scalar parameters
+					$params[$name] = $meta[self::FilterIn]((string) $params[$name]);
+					if ($params[$name] === null && !isset($meta[self::Fixity])) {
 						return null; // rejected by filter
 					}
 				}
-
-			} elseif (isset($meta[self::FIXITY])) {
-				$params[$name] = $meta[self::VALUE];
+			} elseif (isset($meta[self::Fixity])) {
+				$params[$name] = $meta[self::Value];
 			}
 		}
 
-		if (isset($this->metadata[null][self::FILTER_IN])) {
-			$params = $this->metadata[null][self::FILTER_IN]($params);
+		if (isset($this->metadata[''][self::FilterIn])) {
+			$params = $this->metadata[''][self::FilterIn]($params);
 			if ($params === null) {
 				return null;
 			}
@@ -195,21 +246,65 @@ class Route implements Router
 	}
 
 
-	/**
-	 * Constructs absolute URL from array.
-	 */
+	/** @param array<string, mixed>  $params */
 	public function constructUrl(array $params, Nette\Http\UrlScript $refUrl): ?string
 	{
-		$metadata = $this->metadata;
+		if (!$this->preprocessParams($params)) {
+			return null;
+		}
 
-		if (isset($metadata[null][self::FILTER_OUT])) {
-			$params = $metadata[null][self::FILTER_OUT]($params);
+		$url = $this->compileUrl($params);
+		if ($url === null) {
+			return null;
+		}
+
+		// absolutize
+		if ($this->type === self::Relative) {
+			$url = (($tmp = $refUrl->getAuthority()) ? "//$tmp" : '') . $refUrl->getBasePath() . $url;
+
+		} elseif ($this->type === self::Path) {
+			$url = (($tmp = $refUrl->getAuthority()) ? "//$tmp" : '') . $url;
+
+		} else {
+			$host = $refUrl->getHost();
+			$parts = self::hostParts($host);
+			$url = strtr($url, [
+				'/%basePath%/' => $refUrl->getBasePath(),
+				'%tld%' => $parts[0],
+				'%domain%' => isset($parts[1]) ? "$parts[1].$parts[0]" : $parts[0],
+				'%sld%' => $parts[1] ?? '',
+				'%host%' => $host,
+			]);
+		}
+
+		$url = ($this->scheme ?: $refUrl->getScheme()) . ':' . $url;
+
+		// build query string
+		$params = self::renameKeys($params, $this->xlat);
+		$sep = ini_get('arg_separator.input');
+		$query = http_build_query(self::objectsToArrays($params), '', $sep ? $sep[0] : '&');
+		if ($query !== '') {
+			$url .= '?' . $query;
+		}
+
+		return $url;
+	}
+
+
+	/** @param array<string, mixed>  $params */
+	private function preprocessParams(array &$params): bool
+	{
+		$filter = $this->metadata[''][self::FilterOut] ?? null;
+		if ($filter) {
+			$params = $filter($params);
 			if ($params === null) {
-				return null;
+				return false; // rejected by global filter
 			}
 		}
 
-		foreach ($metadata as $name => $meta) {
+		foreach ($this->metadata as $name => $meta) {
+			$fixity = $meta[self::Fixity] ?? null;
+
 			if (!isset($params[$name])) {
 				continue; // retains null values
 			}
@@ -220,217 +315,180 @@ class Route implements Router
 					: (string) $params[$name];
 			}
 
-			if (isset($meta[self::FIXITY])) {
-				if ($params[$name] === $meta[self::VALUE]) { // remove default values; null values are retain
+			if ($fixity !== null) {
+				if ($params[$name] === $meta[self::Value]) { // remove default values; null values are retain
 					unset($params[$name]);
 					continue;
 
-				} elseif ($meta[self::FIXITY] === self::CONSTANT) {
-					return null; // missing or wrong parameter '$name'
+				} elseif ($fixity === self::Constant) {
+					return false; // wrong parameter value
 				}
 			}
 
-			if (is_scalar($params[$name]) && isset($meta[self::FILTER_TABLE_OUT][$params[$name]])) {
-				$params[$name] = $meta[self::FILTER_TABLE_OUT][$params[$name]];
+			if (is_scalar($params[$name]) && isset($meta[self::FilterTableOut][$params[$name]])) {
+				$params[$name] = $meta[self::FilterTableOut][$params[$name]];
 
-			} elseif (isset($meta[self::FILTER_TABLE_OUT]) && !empty($meta[self::FILTER_STRICT])) {
-				return null;
+			} elseif (isset($meta[self::FilterTableOut]) && !empty($meta[self::FilterStrict])) {
+				return false;
 
-			} elseif (isset($meta[self::FILTER_OUT])) {
-				$params[$name] = $meta[self::FILTER_OUT]($params[$name]);
+			} elseif (isset($meta[self::FilterOut])) {
+				if (!is_scalar($params[$name]) && $meta[self::FilterOut] === ($this->defaultMeta['#'][self::FilterOut] ?? null)) {
+					return false; // the default filter cannot convert a non-scalar value to a path segment
+				}
+
+				$params[$name] = $meta[self::FilterOut]($params[$name]);
 			}
 
 			if (
-				isset($meta[self::PATTERN])
-				&& !preg_match("#(?:{$meta[self::PATTERN]})$#DA", rawurldecode((string) $params[$name]))
+				isset($meta[self::Pattern])
+				&& (!is_scalar($params[$name])
+					|| !preg_match("#(?:{$meta[self::Pattern]})$#DA", rawurldecode((string) $params[$name])))
 			) {
-				return null; // pattern not match
+				return false; // pattern not match
 			}
 		}
 
-		// compositing path
-		$sequence = $this->sequence;
+		return true;
+	}
+
+
+	/** @param array<string, mixed>  $params */
+	private function compileUrl(array &$params): ?string
+	{
 		$brackets = [];
 		$required = null; // null for auto-optional
-		$url = '';
-		$i = count($sequence) - 1;
+		$path = '';
+		$i = count($this->sequence) - 1;
+
 		do {
-			$url = $sequence[$i] . $url;
+			$path = $this->sequence[$i] . $path;
 			if ($i === 0) {
-				break;
+				return $path;
 			}
+
 			$i--;
 
-			$name = $sequence[$i--]; // parameter name
+			$name = $this->sequence[$i--]; // parameter name
 
 			if ($name === ']') { // opening optional part
-				$brackets[] = $url;
+				$brackets[] = $path;
 
 			} elseif ($name[0] === '[') { // closing optional part
 				$tmp = array_pop($brackets);
 				if ($required < count($brackets) + 1) { // is this level optional?
 					if ($name !== '[!') { // and not "required"-optional
-						$url = $tmp;
+						$path = $tmp;
 					}
 				} else {
 					$required = count($brackets);
 				}
-
 			} elseif ($name[0] === '?') { // "foo" parameter
 				continue;
 
 			} elseif (isset($params[$name]) && $params[$name] !== '') {
 				$required = count($brackets); // make this level required
-				$url = $params[$name] . $url;
+				$path = $params[$name] . $path;
 				unset($params[$name]);
 
-			} elseif (isset($metadata[$name][self::FIXITY])) { // has default value?
-				$url = $required === null && !$brackets // auto-optional
+			} elseif (isset($this->metadata[$name][self::Fixity])) { // has default value?
+				$path = $required === null && !$brackets // auto-optional
 					? ''
-					: $metadata[$name][self::DEFAULT] . $url;
+					: $this->metadata[$name][self::Default] . $path;
 
 			} else {
 				return null; // missing parameter '$name'
 			}
 		} while (true);
+	}
 
-		$scheme = $this->scheme ?: $refUrl->getScheme();
 
-		// absolutize path
-		if ($this->type === self::RELATIVE) {
-			$url = (($tmp = $refUrl->getAuthority()) ? "//$tmp" : '') . $refUrl->getBasePath() . $url;
+	private function detectMaskType(): string
+	{
+		// '//host/path' vs. '/abs. path' vs. 'relative path'
+		if (preg_match('#(?:(https?):)?(//.*)#A', $this->mask, $m)) {
+			$this->type = self::Host;
+			[, $this->scheme, $path] = $m;
+			return $path;
 
-		} elseif ($this->type === self::PATH) {
-			$url = (($tmp = $refUrl->getAuthority()) ? "//$tmp" : '') . $url;
+		} elseif (str_starts_with($this->mask, '/')) {
+			$this->type = self::Path;
 
 		} else {
-			$host = $refUrl->getHost();
-			$parts = ip2long($host)
-				? [$host]
-				: array_reverse(explode('.', $host));
-			$url = strtr($url, [
-				'/%basePath%/' => $refUrl->getBasePath(),
-				'%tld%' => $parts[0],
-				'%domain%' => isset($parts[1]) ? "$parts[1].$parts[0]" : $parts[0],
-				'%sld%' => $parts[1] ?? '',
-				'%host%' => $host,
-			]);
+			$this->type = self::Relative;
 		}
 
-		$url = $scheme . ':' . $url;
-
-		// build query string
-		if ($this->xlat) {
-			$params = self::renameKeys($params, $this->xlat);
-		}
-
-		$sep = ini_get('arg_separator.input');
-		$query = http_build_query($params, '', $sep ? $sep[0] : '&');
-		if ($query !== '') {
-			$url .= '?' . $query;
-		}
-
-		return $url;
+		return $this->mask;
 	}
 
 
 	/**
-	 * Parse mask and array of default values; initializes object.
+	 * @param array<string, mixed>  $metadata
+	 * @return array<string, array<string, mixed>>
 	 */
-	private function setMask(string $mask, array $metadata): void
+	private function normalizeMetadata(array $metadata): array
 	{
-		$this->mask = $mask;
-
-		// detect '//host/path' vs. '/abs. path' vs. 'relative path'
-		if (preg_match('#(?:(https?):)?(//.*)#A', $mask, $m)) {
-			$this->type = self::HOST;
-			[, $this->scheme, $mask] = $m;
-
-		} elseif (substr($mask, 0, 1) === '/') {
-			$this->type = self::PATH;
-
-		} else {
-			$this->type = self::RELATIVE;
-		}
-
 		foreach ($metadata as $name => $meta) {
 			if (!is_array($meta)) {
-				$metadata[$name] = $meta = [self::VALUE => $meta];
+				$metadata[$name] = $meta = [self::Value => $meta];
 			}
 
-			if (array_key_exists(self::VALUE, $meta)) {
-				if (is_scalar($meta[self::VALUE])) {
-					$metadata[$name][self::VALUE] = $meta[self::VALUE] === false
+			if (array_key_exists(self::Value, $meta)) {
+				if (is_scalar($meta[self::Value])) {
+					$metadata[$name][self::Value] = $meta[self::Value] === false
 						? '0'
-						: (string) $meta[self::VALUE];
+						: (string) $meta[self::Value];
 				}
-				$metadata[$name]['fixity'] = self::CONSTANT;
+
+				$metadata[$name]['fixity'] = self::Constant;
 			}
 		}
 
-		if (strpbrk($mask, '?<>[]') === false) {
-			$this->re = '#' . preg_quote($mask, '#') . '/?$#DA';
-			$this->sequence = [$mask];
-			$this->metadata = $metadata;
+		return $metadata;
+	}
+
+
+	private function parseMask(string $path): void
+	{
+		// <parameter-name[=default] [pattern]> or [ or ] or ?...
+		$parts = Strings::split($path, '/<([^<>= ]+)(=[^<> ]*)? *([^<>]*)>|(\[!?|]|\s*\?.*)/');
+
+		$i = count($parts) - 1;
+		if ($i === 0) {
+			$this->re = '#' . preg_quote($parts[0], '#') . '/?$#DA';
+			$this->sequence = [$parts[0]];
 			return;
 		}
 
-		// PARSE MASK
-		// <parameter-name[=default] [pattern]> or [ or ] or ?...
-		$parts = Strings::split($mask, '/<([^<>= ]+)(=[^<> ]*)? *([^<>]*)>|(\[!?|\]|\s*\?.*)/');
-
-		$this->xlat = [];
-		$i = count($parts) - 1;
-
-		// PARSE QUERY PART OF MASK
-		if (isset($parts[$i - 1]) && substr(ltrim($parts[$i - 1]), 0, 1) === '?') {
-			// name=<parameter-name [pattern]>
-			$matches = Strings::matchAll($parts[$i - 1], '/(?:([a-zA-Z0-9_.-]+)=)?<([^> ]+) *([^>]*)>/');
-
-			foreach ($matches as [, $param, $name, $pattern]) { // $pattern is not used
-				$meta = ($metadata[$name] ?? []) + ($this->defaultMeta['?' . $name] ?? []);
-
-				if (array_key_exists(self::VALUE, $meta)) {
-					$meta[self::FIXITY] = self::IN_QUERY;
-				}
-
-				unset($meta[self::PATTERN]);
-				$meta[self::FILTER_TABLE_OUT] = empty($meta[self::FILTER_TABLE])
-					? null
-					: array_flip($meta[self::FILTER_TABLE]);
-
-				$metadata[$name] = $meta;
-				if ($param !== '') {
-					$this->xlat[$name] = $param;
-				}
-			}
+		if ($this->parseQuery($parts)) {
 			$i -= 5;
 		}
 
-		// PARSE PATH PART OF MASK
 		$brackets = 0; // optional level
 		$re = '';
 		$sequence = [];
 		$autoOptional = true;
-		$aliases = [];
+
 		do {
 			$part = $parts[$i]; // part of path
 			if (strpbrk($part, '<>') !== false) {
-				throw new Nette\InvalidArgumentException("Unexpected '$part' in mask '$mask'.");
+				throw new Nette\InvalidArgumentException("Unexpected '$part' in mask '$this->mask'.");
 			}
+
 			array_unshift($sequence, $part);
 			$re = preg_quote($part, '#') . $re;
 			if ($i === 0) {
 				break;
 			}
+
 			$i--;
 
 			$part = $parts[$i]; // [ or ]
 			if ($part === '[' || $part === ']' || $part === '[!') {
 				$brackets += $part[0] === '[' ? -1 : 1;
 				if ($brackets < 0) {
-					throw new Nette\InvalidArgumentException("Unexpected '$part' in mask '$mask'.");
+					throw new Nette\InvalidArgumentException("Unexpected '$part' in mask '$this->mask'.");
 				}
+
 				array_unshift($sequence, $part);
 				$re = ($part[0] === '[' ? '(?:' : ')?') . $re;
 				$i -= 4;
@@ -452,107 +510,97 @@ class Route implements Router
 			}
 
 			// pattern, condition & metadata
-			$meta = ($metadata[$name] ?? []) + ($this->defaultMeta[$name] ?? $this->defaultMeta['#']);
+			$meta = ($this->metadata[$name] ?? []) + ($this->defaultMeta[$name] ?? $this->defaultMeta['#']);
 
-			if ($pattern === '' && isset($meta[self::PATTERN])) {
-				$pattern = $meta[self::PATTERN];
+			if ($pattern === '' && isset($meta[self::Pattern])) {
+				$pattern = $meta[self::Pattern];
 			}
 
 			if ($default !== '') {
-				$meta[self::VALUE] = substr($default, 1);
-				$meta[self::FIXITY] = self::IN_PATH;
+				$meta[self::Value] = substr($default, 1);
+				$meta[self::Fixity] = self::InPath;
 			}
 
-			$meta[self::FILTER_TABLE_OUT] = empty($meta[self::FILTER_TABLE])
+			$meta[self::FilterTableOut] = empty($meta[self::FilterTable])
 				? null
-				: array_flip($meta[self::FILTER_TABLE]);
-			if (array_key_exists(self::VALUE, $meta)) {
-				if (isset($meta[self::FILTER_TABLE_OUT][$meta[self::VALUE]])) {
-					$meta[self::DEFAULT] = $meta[self::FILTER_TABLE_OUT][$meta[self::VALUE]];
+				: array_flip($meta[self::FilterTable]);
+			if (array_key_exists(self::Value, $meta)) {
+				if (isset($meta[self::FilterTableOut][$meta[self::Value]])) {
+					$meta[self::Default] = $meta[self::FilterTableOut][$meta[self::Value]];
 
-				} elseif (isset($meta[self::VALUE], $meta[self::FILTER_OUT])) {
-					$meta[self::DEFAULT] = $meta[self::FILTER_OUT]($meta[self::VALUE]);
+				} elseif (isset($meta[self::Value], $meta[self::FilterOut])) {
+					$meta[self::Default] = $meta[self::FilterOut]($meta[self::Value]);
 
 				} else {
-					$meta[self::DEFAULT] = $meta[self::VALUE];
+					$meta[self::Default] = $meta[self::Value];
 				}
 			}
-			$meta[self::PATTERN] = $pattern;
+
+			$meta[self::Pattern] = $pattern;
 
 			// include in expression
-			$aliases['p' . $i] = $name;
+			$this->aliases['p' . $i] = $name;
 			$re = '(?P<p' . $i . '>(?U)' . $pattern . ')' . $re;
 			if ($brackets) { // is in brackets?
-				if (!isset($meta[self::VALUE])) {
-					$meta[self::VALUE] = $meta[self::DEFAULT] = null;
+				if (!isset($meta[self::Value])) {
+					$meta[self::Value] = $meta[self::Default] = null;
 				}
-				$meta[self::FIXITY] = self::IN_PATH;
 
-			} elseif (isset($meta[self::FIXITY])) {
+				$meta[self::Fixity] = self::InPath;
+
+			} elseif (isset($meta[self::Fixity])) {
 				if ($autoOptional) {
 					$re = '(?:' . $re . ')?';
 				}
-				$meta[self::FIXITY] = self::IN_PATH;
+
+				$meta[self::Fixity] = self::InPath;
 
 			} else {
 				$autoOptional = false;
 			}
 
-			$metadata[$name] = $meta;
+			$this->metadata[$name] = $meta;
 		} while (true);
 
 		if ($brackets) {
-			throw new Nette\InvalidArgumentException("Missing '[' in mask '$mask'.");
+			throw new Nette\InvalidArgumentException("Missing '[' in mask '$this->mask'.");
 		}
 
-		$this->aliases = $aliases;
 		$this->re = '#' . $re . '/?$#DA';
-		$this->metadata = $metadata;
 		$this->sequence = $sequence;
 	}
 
 
-	/**
-	 * Returns mask.
-	 */
-	public function getMask(): string
+	/** @param list<string>  $parts */
+	private function parseQuery(array $parts): bool
 	{
-		return $this->mask;
-	}
+		$query = $parts[count($parts) - 2] ?? '';
+		if (!str_starts_with(ltrim($query), '?')) {
+			return false;
+		}
 
+		// name=<parameter-name [pattern]>
+		$matches = Strings::matchAll($query, '/(?:([a-zA-Z0-9_.-]+)=)?<([^> ]+) *([^>]*)>/');
 
-	/**
-	 * Returns default values.
-	 */
-	public function getDefaults(): array
-	{
-		$defaults = [];
-		foreach ($this->metadata as $name => $meta) {
-			if (isset($meta[self::FIXITY])) {
-				$defaults[$name] = $meta[self::VALUE];
+		foreach ($matches as [, $param, $name, $pattern]) { // $pattern is not used
+			$meta = ($this->metadata[$name] ?? []) + ($this->defaultMeta['?' . $name] ?? []);
+
+			if (array_key_exists(self::Value, $meta)) {
+				$meta[self::Fixity] = self::InQuery;
+			}
+
+			unset($meta[self::Pattern]);
+			$meta[self::FilterTableOut] = empty($meta[self::FilterTable])
+				? null
+				: array_flip($meta[self::FilterTable]);
+
+			$this->metadata[$name] = $meta;
+			if ($param !== '') {
+				$this->xlat[$name] = $param;
 			}
 		}
-		return $defaults;
-	}
 
-
-	/** @internal */
-	protected function getMetadata(): array
-	{
-		return $this->metadata;
-	}
-
-
-	/** @internal */
-	public function getConstantParameters(): array
-	{
-		$res = [];
-		foreach ($this->metadata as $name => $meta) {
-			if (isset($meta[self::FIXITY]) && $meta[self::FIXITY] === self::CONSTANT) {
-				$res[$name] = $meta[self::VALUE];
-			}
-		}
-		return $res;
+		return true;
 	}
 
 
@@ -560,11 +608,14 @@ class Route implements Router
 
 
 	/**
-	 * Rename keys in array.
+	 * Renames keys in array according to the translation table.
+	 * @param array<string, mixed>  $arr
+	 * @param array<string, string>  $xlat
+	 * @return array<string, mixed>
 	 */
 	private static function renameKeys(array $arr, array $xlat): array
 	{
-		if (empty($xlat)) {
+		if (!$xlat) {
 			return $arr;
 		}
 
@@ -578,15 +629,55 @@ class Route implements Router
 				$res[$k] = $v;
 			}
 		}
+
 		return $res;
 	}
 
 
 	/**
-	 * Url encode.
+	 * Converts objects to arrays of their public properties, as http_build_query() did on its own before PHP 8.6.
+	 * @internal
+	 * @param array<mixed>  $arr
+	 * @return array<mixed>
+	 */
+	public static function objectsToArrays(array $arr): array
+	{
+		foreach ($arr as &$v) {
+			if (is_object($v)) {
+				$v = get_object_vars($v);
+			}
+			if (is_array($v)) {
+				$v = self::objectsToArrays($v);
+			}
+		}
+
+		return $arr;
+	}
+
+
+	/**
+	 * Splits a host into parts for %tld%/%domain%/%sld% wildcards; IP addresses are kept whole.
+	 * @internal
+	 * @return non-empty-list<string>
+	 */
+	public static function hostParts(string $host): array
+	{
+		return str_starts_with($host, '[') || ip2long($host) !== false // [IPv6] or IPv4
+			? [$host]
+			: array_reverse(explode('.', $host));
+	}
+
+
+	/**
+	 * Encodes a parameter value for use in a URL path segment, leaving allowed characters unencoded.
 	 */
 	public static function param2path(string $s): string
 	{
-		return str_replace('%2F', '/', rawurlencode($s));
+		// segment + "/", see https://datatracker.ietf.org/doc/html/rfc3986#appendix-A
+		return (string) preg_replace_callback(
+			'#[^\w.~!$&\'()*+,;=:@/-]#',
+			fn($m) => rawurlencode($m[0]),
+			$s,
+		);
 	}
 }

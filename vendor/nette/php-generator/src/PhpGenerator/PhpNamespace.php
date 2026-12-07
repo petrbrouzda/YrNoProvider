@@ -1,62 +1,58 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\PhpGenerator;
 
 use Nette;
 use Nette\InvalidStateException;
+use function strlen;
 
 
 /**
- * Namespaced part of a PHP file.
- *
- * Generates:
- * - namespace statement
- * - variable amount of use statements
- * - one or more class declarations
+ * Represents a PHP namespace with use statements and contained class-like types and functions.
  */
 final class PhpNamespace
 {
-	use Nette\SmartObject;
-
 	public const
-		NAME_NORMAL = 'n',
-		NAME_FUNCTION = 'f',
-		NAME_CONSTANT = 'c';
+		NameNormal = 'n',
+		NameFunction = 'f',
+		NameConstant = 'c';
 
-	/** @var string */
-	private $name;
+	#[\Deprecated('use PhpNamespace::NameNormal')]
+	public const NAME_NORMAL = self::NameNormal;
 
-	/** @var bool */
-	private $bracketedSyntax = false;
+	#[\Deprecated('use PhpNamespace::NameFunction')]
+	public const NAME_FUNCTION = self::NameFunction;
 
-	/** @var string[][] */
-	private $aliases = [
-		self::NAME_NORMAL => [],
-		self::NAME_FUNCTION => [],
-		self::NAME_CONSTANT => [],
+	#[\Deprecated('use PhpNamespace::NameConstant')]
+	public const NAME_CONSTANT = self::NameConstant;
+
+	private bool $bracketedSyntax = false;
+
+	/** @var array<string, array<string, string>> */
+	private array $aliases = [
+		self::NameNormal => [],
+		self::NameFunction => [],
+		self::NameConstant => [],
 	];
 
-	/** @var ClassType[] */
-	private $classes = [];
+	/** @var array<string, ClassType|InterfaceType|TraitType|EnumType> */
+	private array $classes = [];
 
-	/** @var GlobalFunction[] */
-	private $functions = [];
+	/** @var array<string, GlobalFunction> */
+	private array $functions = [];
 
 
-	public function __construct(string $name)
-	{
+	public function __construct(
+		private readonly string $name,
+	) {
 		if ($name !== '' && !Helpers::isNamespaceIdentifier($name)) {
 			throw new Nette\InvalidArgumentException("Value '$name' is not valid name.");
 		}
-
-		$this->name = $name;
 	}
 
 
@@ -67,10 +63,9 @@ final class PhpNamespace
 
 
 	/**
-	 * @return static
 	 * @internal
 	 */
-	public function setBracketedSyntax(bool $state = true): self
+	public function setBracketedSyntax(bool $state = true): static
 	{
 		$this->bracketedSyntax = $state;
 		return $this;
@@ -83,32 +78,27 @@ final class PhpNamespace
 	}
 
 
-	/** @deprecated  use hasBracketedSyntax() */
-	public function getBracketedSyntax(): bool
-	{
-		return $this->bracketedSyntax;
-	}
-
-
 	/**
-	 * @throws InvalidStateException
-	 * @return static
+	 * Adds a use statement for a class, function, or constant.
+	 * Auto-generates an alias if the short name conflicts with existing names.
+	 * @param  self::Name*  $of
+	 * @throws InvalidStateException  if the alias is already used for a different name
 	 */
-	public function addUse(string $name, ?string $alias = null, string $of = self::NAME_NORMAL): self
+	public function addUse(string $name, ?string $alias = null, string $of = self::NameNormal): static
 	{
 		if (
-			!Helpers::isNamespaceIdentifier($name, true)
-			|| (Helpers::isIdentifier($name) && isset(Helpers::KEYWORDS[strtolower($name)]))
+			!Helpers::isNamespaceIdentifier($name, allowLeadingSlash: true)
+			|| (Helpers::isIdentifier($name) && isset(Helpers::Keywords[strtolower($name)]))
 		) {
 			throw new Nette\InvalidArgumentException("Value '$name' is not valid class/function/constant name.");
 
-		} elseif ($alias && (!Helpers::isIdentifier($alias) || isset(Helpers::KEYWORDS[strtolower($alias)]))) {
+		} elseif ($alias && (!Helpers::isIdentifier($alias) || isset(Helpers::Keywords[strtolower($alias)]))) {
 			throw new Nette\InvalidArgumentException("Value '$alias' is not valid alias.");
 		}
 
 		$name = ltrim($name, '\\');
 		$aliases = array_change_key_case($this->aliases[$of]);
-		$used = [self::NAME_NORMAL => $this->classes, self::NAME_FUNCTION => $this->functions, self::NAME_CONSTANT => []][$of];
+		$used = [self::NameNormal => $this->classes, self::NameFunction => $this->functions, self::NameConstant => []][$of];
 
 		if ($alias === null) {
 			$base = Helpers::extractShortName($name);
@@ -122,7 +112,7 @@ final class PhpNamespace
 			$lower = strtolower($alias);
 			if (isset($aliases[$lower]) && strcasecmp($aliases[$lower], $name) !== 0) {
 				throw new InvalidStateException(
-					"Alias '$alias' used already for '{$aliases[$lower]}', cannot use for '$name'."
+					"Alias '$alias' used already for '{$aliases[$lower]}', cannot use for '$name'.",
 				);
 			} elseif (isset($used[$lower])) {
 				throw new Nette\InvalidStateException("Name '$alias' used already for '$this->name\\{$used[$lower]->getName()}'.");
@@ -134,49 +124,68 @@ final class PhpNamespace
 	}
 
 
-	/** @return static */
-	public function addUseFunction(string $name, ?string $alias = null): self
+	/**
+	 * Removes a use statement.
+	 * @param  self::Name*  $of
+	 */
+	public function removeUse(string $name, string $of = self::NameNormal): void
 	{
-		return $this->addUse($name, $alias, self::NAME_FUNCTION);
+		foreach ($this->aliases[$of] as $alias => $item) {
+			if (strcasecmp($item, $name) === 0) {
+				unset($this->aliases[$of][$alias]);
+			}
+		}
 	}
 
 
-	/** @return static */
-	public function addUseConstant(string $name, ?string $alias = null): self
+	/**
+	 * Adds a use statement for a function.
+	 */
+	public function addUseFunction(string $name, ?string $alias = null): static
 	{
-		return $this->addUse($name, $alias, self::NAME_CONSTANT);
+		return $this->addUse($name, $alias, self::NameFunction);
 	}
 
 
-	/** @return string[] */
-	public function getUses(string $of = self::NAME_NORMAL): array
+	/**
+	 * Adds a use statement for a constant.
+	 */
+	public function addUseConstant(string $name, ?string $alias = null): static
 	{
-		asort($this->aliases[$of]);
+		return $this->addUse($name, $alias, self::NameConstant);
+	}
+
+
+	/**
+	 * Returns use statements, sorted alphabetically and excluding redundant aliases within the same namespace.
+	 * @param  self::Name*  $of
+	 * @return array<string, string>  alias => fully qualified name
+	 */
+	public function getUses(string $of = self::NameNormal): array
+	{
+		uasort($this->aliases[$of], fn(string $a, string $b): int => strtr($a, '\\', ' ') <=> strtr($b, '\\', ' '));
 		return array_filter(
 			$this->aliases[$of],
-			function ($name, $alias) { return strcasecmp(($this->name ? $this->name . '\\' : '') . $alias, $name); },
-			ARRAY_FILTER_USE_BOTH
+			fn($name, $alias) => (bool) strcasecmp(($this->name ? $this->name . '\\' : '') . $alias, $name),
+			ARRAY_FILTER_USE_BOTH,
 		);
 	}
 
 
-	/** @deprecated  use simplifyName() */
-	public function unresolveName(string $name): string
+	/**
+	 * Resolves a relative or aliased name to its fully qualified form.
+	 * @param  self::Name*  $of
+	 */
+	public function resolveName(string $name, string $of = self::NameNormal): string
 	{
-		return $this->simplifyName($name);
-	}
-
-
-	public function resolveName(string $name, string $of = self::NAME_NORMAL): string
-	{
-		if (isset(Helpers::KEYWORDS[strtolower($name)]) || $name === '') {
+		if (isset(Helpers::Keywords[strtolower($name)]) || $name === '') {
 			return $name;
 		} elseif ($name[0] === '\\') {
 			return substr($name, 1);
 		}
 
 		$aliases = array_change_key_case($this->aliases[$of]);
-		if ($of !== self::NAME_NORMAL) {
+		if ($of !== self::NameNormal) {
 			return $aliases[strtolower($name)]
 				?? $this->resolveName(Helpers::extractNamespace($name) . '\\') . Helpers::extractShortName($name);
 		}
@@ -188,21 +197,29 @@ final class PhpNamespace
 	}
 
 
-	public function simplifyType(string $type, string $of = self::NAME_NORMAL): string
+	/**
+	 * Simplifies all class/function/constant names in a type string using current use statements.
+	 * @param  self::Name*  $of
+	 */
+	public function simplifyType(string $type, string $of = self::NameNormal): string
 	{
-		return preg_replace_callback('~[\w\x7f-\xff\\\\]+~', function ($m) use ($of) { return $this->simplifyName($m[0], $of); }, $type);
+		return preg_replace_callback('~[\w\x7f-\xff\\\]+~', fn($m) => $this->simplifyName($m[0], $of), $type);
 	}
 
 
-	public function simplifyName(string $name, string $of = self::NAME_NORMAL): string
+	/**
+	 * Simplifies a fully qualified name to the shortest possible form using current use statements.
+	 * @param  self::Name*  $of
+	 */
+	public function simplifyName(string $name, string $of = self::NameNormal): string
 	{
-		if (isset(Helpers::KEYWORDS[strtolower($name)]) || $name === '') {
+		if (isset(Helpers::Keywords[strtolower($name)]) || $name === '') {
 			return $name;
 		}
 
 		$name = ltrim($name, '\\');
 
-		if ($of !== self::NAME_NORMAL) {
+		if ($of !== self::NameNormal) {
 			foreach ($this->aliases[$of] as $alias => $original) {
 				if (strcasecmp($original, $name) === 0) {
 					return $alias;
@@ -238,87 +255,132 @@ final class PhpNamespace
 	}
 
 
-	/** @return static */
-	public function add(ClassType $class): self
+	/**
+	 * Adds a class-like type or function to the namespace.
+	 * @throws Nette\InvalidStateException if an item with the same name already exists
+	 */
+	public function add(ClassType|InterfaceType|TraitType|EnumType|GlobalFunction $item): static
 	{
-		$name = $class->getName();
-		if ($name === null) {
-			throw new Nette\InvalidArgumentException('Class does not have a name.');
-		}
-
+		$name = $item->getName() ?? throw new Nette\InvalidArgumentException('Class does not have a name.');
 		$lower = strtolower($name);
-		if ($orig = array_change_key_case($this->aliases[self::NAME_NORMAL])[$lower] ?? null) {
+		[$list, $type] = $item instanceof GlobalFunction ? [$this->functions, self::NameFunction] : [$this->classes, self::NameNormal];
+		if (isset($list[$lower]) && $list[$lower] !== $item) {
+			throw new Nette\InvalidStateException("Cannot add '$name', because it already exists.");
+		} elseif ($orig = array_change_key_case($this->aliases[$type])[$lower] ?? null) {
 			throw new Nette\InvalidStateException("Name '$name' used already as alias for $orig.");
 		}
 
-		$this->classes[$lower] = $class;
+		if ($item instanceof GlobalFunction) {
+			$this->functions[$lower] = $item;
+		} else {
+			$this->classes[$lower] = $item;
+			$item->setNamespace($this);
+		}
+
 		return $this;
 	}
 
 
+	/**
+	 * Adds a class to the namespace.
+	 * @throws Nette\InvalidStateException if the class already exists
+	 */
 	public function addClass(string $name): ClassType
 	{
-		$this->add($class = new ClassType($name, $this));
+		$this->add($class = (new ClassType($name))->setNamespace($this));
 		return $class;
 	}
 
 
-	public function addInterface(string $name): ClassType
+	/**
+	 * Adds an interface to the namespace.
+	 * @throws Nette\InvalidStateException if the interface already exists
+	 */
+	public function addInterface(string $name): InterfaceType
 	{
-		return $this->addClass($name)->setType(ClassType::TYPE_INTERFACE);
+		$this->add($iface = (new InterfaceType($name))->setNamespace($this));
+		return $iface;
 	}
 
 
-	public function addTrait(string $name): ClassType
+	/**
+	 * Adds a trait to the namespace.
+	 * @throws Nette\InvalidStateException if the trait already exists
+	 */
+	public function addTrait(string $name): TraitType
 	{
-		return $this->addClass($name)->setType(ClassType::TYPE_TRAIT);
+		$this->add($trait = (new TraitType($name))->setNamespace($this));
+		return $trait;
 	}
 
 
-	public function addEnum(string $name): ClassType
+	/**
+	 * Adds an enum to the namespace.
+	 * @throws Nette\InvalidStateException if the enum already exists
+	 */
+	public function addEnum(string $name): EnumType
 	{
-		return $this->addClass($name)->setType(ClassType::TYPE_ENUM);
+		$this->add($enum = (new EnumType($name))->setNamespace($this));
+		return $enum;
 	}
 
 
-	public function removeClass(string $name): self
+	/**
+	 * Returns a class-like type by name.
+	 * @throws Nette\InvalidArgumentException if the class is not found
+	 */
+	public function getClass(string $name): ClassType|InterfaceType|TraitType|EnumType
 	{
-		unset($this->classes[strtolower($name)]);
-		return $this;
+		return $this->classes[strtolower($name)] ?? throw new Nette\InvalidArgumentException("Class '$name' not found.");
 	}
 
 
-	public function addFunction(string $name): GlobalFunction
-	{
-		$lower = strtolower($name);
-		if ($orig = array_change_key_case($this->aliases[self::NAME_FUNCTION])[$lower] ?? null) {
-			throw new Nette\InvalidStateException("Name '$name' used already as alias for $orig.");
-		}
-
-		return $this->functions[$lower] = new GlobalFunction($name);
-	}
-
-
-	public function removeFunction(string $name): self
-	{
-		unset($this->functions[strtolower($name)]);
-		return $this;
-	}
-
-
-	/** @return ClassType[] */
+	/** @return array<string, ClassType|InterfaceType|TraitType|EnumType> */
 	public function getClasses(): array
 	{
 		$res = [];
 		foreach ($this->classes as $class) {
-			$res[$class->getName()] = $class;
+			$name = $class->getName();
+			assert($name !== null);
+			$res[$name] = $class;
 		}
 
 		return $res;
 	}
 
 
-	/** @return GlobalFunction[] */
+	/**
+	 * Removes a class-like type from the namespace.
+	 */
+	public function removeClass(string $name): static
+	{
+		unset($this->classes[strtolower($name)]);
+		return $this;
+	}
+
+
+	/**
+	 * Adds a function to the namespace.
+	 * @throws Nette\InvalidStateException if the function already exists
+	 */
+	public function addFunction(string $name): GlobalFunction
+	{
+		$this->add($function = new GlobalFunction($name));
+		return $function;
+	}
+
+
+	/**
+	 * Returns a function by name.
+	 * @throws Nette\InvalidArgumentException if the function is not found
+	 */
+	public function getFunction(string $name): GlobalFunction
+	{
+		return $this->functions[strtolower($name)] ?? throw new Nette\InvalidArgumentException("Function '$name' not found.");
+	}
+
+
+	/** @return array<string, GlobalFunction> */
 	public function getFunctions(): array
 	{
 		$res = [];
@@ -330,6 +392,16 @@ final class PhpNamespace
 	}
 
 
+	/**
+	 * Removes a function from the namespace.
+	 */
+	public function removeFunction(string $name): static
+	{
+		unset($this->functions[strtolower($name)]);
+		return $this;
+	}
+
+
 	private static function startsWith(string $a, string $b): bool
 	{
 		return strncasecmp($a, $b, strlen($b)) === 0;
@@ -338,15 +410,6 @@ final class PhpNamespace
 
 	public function __toString(): string
 	{
-		try {
-			return (new Printer)->printNamespace($this);
-		} catch (\Throwable $e) {
-			if (PHP_VERSION_ID >= 70400) {
-				throw $e;
-			}
-
-			trigger_error('Exception in ' . __METHOD__ . "(): {$e->getMessage()} in {$e->getFile()}:{$e->getLine()}", E_USER_ERROR);
-			return '';
-		}
+		return (new Printer)->printNamespace($this);
 	}
 }

@@ -1,16 +1,14 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Tracy (https://tracy.nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Tracy\Dumper;
 
-use Tracy;
 use Tracy\Helpers;
+use function count, is_array, is_bool, is_float, is_int, is_object, is_resource, is_string, strlen;
 
 
 /**
@@ -19,56 +17,57 @@ use Tracy\Helpers;
  */
 final class Describer
 {
-	public const HIDDEN_VALUE = '*****';
+	public const HiddenValue = '*****';
 
 	// Number.MAX_SAFE_INTEGER
-	private const JS_SAFE_INTEGER = 1 << 53 - 1;
+	private const JsSafeInteger = (1 << 53) - 1;
 
-	/** @var int */
-	public $maxDepth = 15;
-
-	/** @var int */
-	public $maxLength = 150;
-
-	/** @var int */
-	public $maxItems = 100;
+	public int $maxDepth = 7;
+	public int $maxLength = 150;
+	public int $maxItems = 100;
 
 	/** @var Value[] */
-	public $snapshot = [];
+	public array $snapshot = [];
+	public bool $debugInfo = false;
 
-	/** @var bool */
-	public $debugInfo = false;
+	/** @var array<string, int> */
+	public array $keysToHide = [];
 
-	/** @var array */
-	public $keysToHide = [];
-
-	/** @var callable|null  fn(string $key, mixed $val): bool */
+	/** @var ?(callable(string $key, mixed $value, ?string $class): bool) */
 	public $scrubber;
 
-	/** @var bool */
-	public $location = false;
+	public bool $location = false;
 
-	/** @var callable[] */
-	public $resourceExposers;
+	/** @var array<string, callable(resource): array<string, mixed>> */
+	public array $resourceExposers = [];
 
-	/** @var array<string,callable> */
-	public $objectExposers;
+	/** @var array<string, callable(object, Value, self): ?array<string, mixed>> */
+	public array $objectExposers = [];
 
-	/** @var (int|\stdClass)[] */
-	public $references = [];
+	/** @var array<string, array{bool, string[]}> */
+	public array $enumProperties = [];
+
+	/** @var array<string, int> */
+	public array $references = [];
 
 
-	public function describe($var): \stdClass
+	public function describe(mixed $var): \stdClass
 	{
-		uksort($this->objectExposers, function ($a, $b): int {
-			return $b === '' || (class_exists($a, false) && is_subclass_of($a, $b)) ? -1 : 1;
-		});
+		// exposers are sorted from the most specific type to the most general: a subtype has more supertypes
+		// than its parent; '' acts as the universal supertype
+		$supertypes = fn(string $type): int => match (true) {
+			$type === '' => -1,
+			class_exists($type, false) || interface_exists($type, autoload: false)
+				=> count(class_parents($type, autoload: false) ?: []) + count(class_implements($type, autoload: false) ?: []),
+			default => 0,
+		};
+		uksort($this->objectExposers, fn($a, $b): int => $supertypes($b) <=> $supertypes($a));
 
 		try {
 			return (object) [
 				'value' => $this->describeVar($var),
 				'snapshot' => $this->snapshot,
-				'location' => $this->location ? self::findLocation() : null,
+				'location' => $this->location ? self::findDumpCallSite() : null,
 			];
 
 		} finally {
@@ -79,76 +78,70 @@ final class Describer
 	}
 
 
-	/**
-	 * @return mixed
-	 */
-	private function describeVar($var, int $depth = 0, ?int $refId = null)
+	private function describeVar(mixed $var, int $depth = 0, ?int $refId = null): mixed
 	{
-		if ($var === null || is_bool($var)) {
-			return $var;
-		}
-
-		$m = 'describe' . explode(' ', gettype($var))[0];
-		return $this->$m($var, $depth, $refId);
+		return match (true) {
+			$var === null, is_bool($var) => $var,
+			is_int($var) => $this->describeInteger($var),
+			is_float($var) => $this->describeDouble($var),
+			is_string($var) => $this->describeString($var, $depth),
+			is_array($var) => $this->describeArray($var, $depth, $refId),
+			is_object($var) => $this->describeObject($var, $depth),
+			default => $this->describeResource($var, $depth), // open or closed resource
+		};
 	}
 
 
-	/**
-	 * @return Value|int
-	 */
-	private function describeInteger(int $num)
+	private function describeInteger(int $num): Value|int
 	{
-		return $num <= self::JS_SAFE_INTEGER && $num >= -self::JS_SAFE_INTEGER
+		return $num <= self::JsSafeInteger && $num >= -self::JsSafeInteger
 			? $num
-			: new Value(Value::TYPE_NUMBER, "$num");
+			: new Value(Value::TypeNumber, "$num");
 	}
 
 
-	/**
-	 * @return Value|float
-	 */
-	private function describeDouble(float $num)
+	private function describeDouble(float $num): Value|float
 	{
-		if (!is_finite($num)) {
-			return new Value(Value::TYPE_NUMBER, (string) $num);
+		if (is_nan($num)) {
+			return new Value(Value::TypeNumber, 'NAN');
+		} elseif (is_infinite($num)) {
+			return new Value(Value::TypeNumber, $num < 0 ? '-INF' : 'INF');
 		}
 
 		$js = json_encode($num);
 		return strpos($js, '.')
 			? $num
-			: new Value(Value::TYPE_NUMBER, "$js.0"); // to distinct int and float in JS
+			: new Value(Value::TypeNumber, "$js.0"); // to distinct int and float in JS
 	}
 
 
-	/**
-	 * @return Value|string
-	 */
-	private function describeString(string $s, int $depth = 0)
+	private function describeString(string $s, int $depth = 0): Value|string
 	{
 		$encoded = Helpers::encodeString($s, $depth ? $this->maxLength : null);
 		if ($encoded === $s) {
 			return $encoded;
 		} elseif (Helpers::isUtf8($s)) {
-			return new Value(Value::TYPE_STRING_HTML, $encoded, Helpers::utf8Length($s));
+			return new Value(Value::TypeStringHtml, $encoded, Helpers::utf8Length($s));
 		} else {
-			return new Value(Value::TYPE_BINARY_HTML, $encoded, strlen($s));
+			return new Value(Value::TypeBinaryHtml, $encoded, strlen($s));
 		}
 	}
 
 
 	/**
-	 * @return Value|array
+	 * @param  mixed[]  $arr
+	 * @return Value|array<int, array{mixed, mixed, 2?: int}>
 	 */
-	private function describeArray(array $arr, int $depth = 0, ?int $refId = null)
+	private function describeArray(array $arr, int $depth = 0, ?int $refId = null): Value|array
 	{
 		if ($refId) {
-			$res = new Value(Value::TYPE_REF, 'p' . $refId);
+			$res = new Value(Value::TypeRef, 'p' . $refId);
 			$value = &$this->snapshot[$res->value];
 			if ($value && $value->depth <= $depth) {
 				return $res;
 			}
 
-			$value = new Value(Value::TYPE_ARRAY);
+			$value = new Value(Value::TypeArray);
 			$value->id = $res->value;
 			$value->depth = $depth;
 			if ($this->maxDepth && $depth >= $this->maxDepth) {
@@ -156,19 +149,19 @@ final class Describer
 				return $res;
 			} elseif ($depth && $this->maxItems && count($arr) > $this->maxItems) {
 				$value->length = count($arr);
-				$arr = array_slice($arr, 0, $this->maxItems, true);
+				$arr = array_slice($arr, 0, $this->maxItems, preserve_keys: true);
 			}
 
 			$items = &$value->items;
 
 		} elseif ($arr && $this->maxDepth && $depth >= $this->maxDepth) {
-			return new Value(Value::TYPE_ARRAY, null, count($arr));
+			return new Value(Value::TypeArray, null, count($arr));
 
 		} elseif ($depth && $this->maxItems && count($arr) > $this->maxItems) {
-			$res = new Value(Value::TYPE_ARRAY, null, count($arr));
+			$res = new Value(Value::TypeArray, null, count($arr));
 			$res->depth = $depth;
 			$items = &$res->items;
-			$arr = array_slice($arr, 0, $this->maxItems, true);
+			$arr = array_slice($arr, 0, $this->maxItems, preserve_keys: true);
 		}
 
 		$items = [];
@@ -176,9 +169,7 @@ final class Describer
 			$refId = $this->getReferenceId($arr, $k);
 			$items[] = [
 				$this->describeVar($k, $depth + 1),
-				$this->isSensitive((string) $k, $v)
-					? new Value(Value::TYPE_TEXT, self::hideValue($v))
-					: $this->describeVar($v, $depth + 1, $refId),
+				$this->describeSensitive((string) $k, $v) ?? $this->describeVar($v, $depth + 1, $refId),
 			] + ($refId ? [2 => $refId] : []);
 		}
 
@@ -191,10 +182,10 @@ final class Describer
 		$id = spl_object_id($obj);
 		$value = &$this->snapshot[$id];
 		if ($value && $value->depth <= $depth) {
-			return new Value(Value::TYPE_REF, $id);
+			return new Value(Value::TypeRef, $id);
 		}
 
-		$value = new Value(Value::TYPE_OBJECT, Helpers::getClass($obj));
+		$value = new Value(Value::TypeObject, get_debug_type($obj));
 		$value->id = $id;
 		$value->depth = $depth;
 		$value->holder = $obj; // to be not released by garbage collector in collecting mode
@@ -202,7 +193,7 @@ final class Describer
 			$rc = $obj instanceof \Closure
 				? new \ReflectionFunction($obj)
 				: new \ReflectionClass($obj);
-			if ($rc->getFileName() && ($editor = Helpers::editorUri($rc->getFileName(), $rc->getStartLine()))) {
+			if ($rc->getFileName() && ($editor = Helpers::editorUri($rc->getFileName(), $rc->getStartLine() ?: null))) {
 				$value->editor = (object) ['file' => $rc->getFileName(), 'line' => $rc->getStartLine(), 'url' => $editor];
 			}
 		}
@@ -211,11 +202,18 @@ final class Describer
 			$value->items = [];
 			$props = $this->exposeObject($obj, $value);
 			foreach ($props ?? [] as $k => $v) {
-				$this->addPropertyTo($value, (string) $k, $v, Value::PROP_VIRTUAL, $this->getReferenceId($props, $k));
+				$this->addPropertyTo(
+					$value,
+					(string) $k,
+					$v,
+					Value::PropertyVirtual,
+					$this->getReferenceId($props, $k),
+					described: $this->describeSensitive((string) $k, $v, get_debug_type($obj)), // props come from user callbacks (__debugInfo, custom exposers)
+				);
 			}
 		}
 
-		return new Value(Value::TYPE_REF, $id);
+		return new Value(Value::TypeRef, $id);
 	}
 
 
@@ -228,7 +226,7 @@ final class Describer
 		$value = &$this->snapshot[$id];
 		if (!$value) {
 			$type = is_resource($resource) ? get_resource_type($resource) : 'closed';
-			$value = new Value(Value::TYPE_RESOURCE, $type . ' resource');
+			$value = new Value(Value::TypeResource, $type . ' resource');
 			$value->id = $id;
 			$value->depth = $depth;
 			$value->items = [];
@@ -239,14 +237,11 @@ final class Describer
 			}
 		}
 
-		return new Value(Value::TYPE_REF, $id);
+		return new Value(Value::TypeRef, $id);
 	}
 
 
-	/**
-	 * @return Value|string
-	 */
-	public function describeKey(string $key)
+	public function describeKey(string $key): Value|string
 	{
 		if (preg_match('#^[\w!\#$%&*+./;<>?@^{|}~-]{1,50}$#D', $key) && !preg_match('#^(true|false|null)$#iD', $key)) {
 			return $key;
@@ -254,7 +249,7 @@ final class Describer
 
 		$value = $this->describeString($key);
 		return is_string($value) // ensure result is Value
-			? new Value(Value::TYPE_STRING_HTML, $key, Helpers::utf8Length($key))
+			? new Value(Value::TypeStringHtml, $key, Helpers::utf8Length($key))
 			: $value;
 	}
 
@@ -262,27 +257,32 @@ final class Describer
 	public function addPropertyTo(
 		Value $value,
 		string $k,
-		$v,
-		$type = Value::PROP_VIRTUAL,
+		mixed $v,
+		int $type = Value::PropertyVirtual,
 		?int $refId = null,
-		?string $class = null
-	) {
+		?string $class = null,
+		?Value $described = null,
+	): void
+	{
 		if ($value->depth && $this->maxItems && count($value->items ?? []) >= $this->maxItems) {
-			$value->length = ($value->length ?? count($value->items)) + 1;
+			$value->length = ($value->length ?? count($value->items ?? [])) + 1;
 			return;
 		}
 
-		$class = $class ?? $value->value;
+		$class ??= is_string($value->value) ? $value->value : null;
+		if ($type !== Value::PropertyVirtual) {
+			$described = $this->describeSensitive($k, $v, $class) ?? $described;
+		}
+
 		$value->items[] = [
 			$this->describeKey($k),
-			$type !== Value::PROP_VIRTUAL && $this->isSensitive($k, $v, $class)
-				? new Value(Value::TYPE_TEXT, self::hideValue($v))
-				: $this->describeVar($v, $value->depth + 1, $refId),
-			$type === Value::PROP_PRIVATE ? $class : $type,
+			$described ?? $this->describeVar($v, $value->depth + 1, $refId),
+			$type === Value::PropertyPrivate ? $class : $type,
 		] + ($refId ? [3 => $refId] : []);
 	}
 
 
+	/** @return ?array<string, mixed> */
 	private function exposeObject(object $obj, Value $value): ?array
 	{
 		foreach ($this->objectExposers as $type => $dumper) {
@@ -300,92 +300,90 @@ final class Describer
 	}
 
 
-	private function isSensitive(string $key, $val, ?string $class = null): bool
+	/**
+	 * Returns the hidden form of a value whose key is sensitive, otherwise null.
+	 */
+	public function describeSensitive(string $key, mixed $val, ?string $class = null): ?Value
 	{
-		return ($this->scrubber !== null && ($this->scrubber)($key, $val, $class))
+		if (!$this->isSensitive($key, $val, $class)) {
+			return null;
+		} elseif ($val instanceof \SensitiveParameterValue) {
+			$val = $val->getValue();
+		}
+
+		return new Value(Value::TypeText, self::HiddenValue . ' (' . get_debug_type($val) . ')');
+	}
+
+
+	/**
+	 * Hides values of query parameters whose name or any [segment] of it is sensitive, in URL or query string.
+	 */
+	public function hideSensitiveQuery(string $url): string
+	{
+		return preg_replace_callback('#(?<=^|[?&])([^&=?/]+)=([^&]*)#', function (array $m): string {
+			$name = urldecode($m[1]);
+			$value = urldecode($m[2]);
+			foreach (array_unique([$name, ...preg_split('#[[\]]+#', $name, flags: PREG_SPLIT_NO_EMPTY)]) as $key) {
+				if ($this->isSensitive($key, $value)) {
+					return $m[1] . '=' . self::HiddenValue;
+				}
+			}
+
+			return $m[0];
+		}, $url);
+	}
+
+
+	private function isSensitive(string $key, mixed $val, ?string $class = null): bool
+	{
+		return $val instanceof \SensitiveParameterValue
+			|| ($this->scrubber !== null && ($this->scrubber)($key, $val, $class))
 			|| isset($this->keysToHide[strtolower($key)])
 			|| isset($this->keysToHide[strtolower($class . '::$' . $key)]);
 	}
 
 
-	private static function hideValue($var): string
+	/** @param class-string  $class */
+	public function describeEnumProperty(string $class, string $property, mixed $value): ?Value
 	{
-		return self::HIDDEN_VALUE . ' (' . (is_object($var) ? Helpers::getClass($var) : gettype($var)) . ')';
-	}
-
-
-	public function getReferenceId($arr, $key): ?int
-	{
-		if (PHP_VERSION_ID >= 70400) {
-			if ((!$rr = \ReflectionReference::fromArrayElement($arr, $key))) {
-				return null;
-			}
-
-			$tmp = &$this->references[$rr->getId()];
-			if ($tmp === null) {
-				return $tmp = count($this->references);
-			}
-
-			return $tmp;
-		}
-
-		$uniq = new \stdClass;
-		$copy = $arr;
-		$orig = $copy[$key];
-		$copy[$key] = $uniq;
-		if ($arr[$key] !== $uniq) {
+		[$set, $constants] = $this->enumProperties["$class::$property"] ?? [false, []];
+		if (!is_int($value)
+			|| !$constants
+			|| !($constants = Helpers::decomposeFlags($value, $set, $constants))
+		) {
 			return null;
 		}
 
-		$res = array_search($uniq, $this->references, true);
-		$copy[$key] = $orig;
-		if ($res === false) {
-			$this->references[] = &$arr[$key];
-			return count($this->references);
-		}
+		$constants = array_map(fn(string $const): string => str_replace("$class::", 'self::', $const), $constants);
+		return new Value(Value::TypeNumber, implode(' | ', $constants) . " ($value)");
+	}
 
-		return $res + 1;
+
+	/** @param  mixed[]  $arr */
+	public function getReferenceId(array $arr, string|int $key): ?int
+	{
+		return ($rr = \ReflectionReference::fromArrayElement($arr, $key))
+			? ($this->references[$rr->getId()] ??= count($this->references) + 1)
+			: null;
 	}
 
 
 	/**
-	 * Finds the location where dump was called. Returns [file, line, code]
+	 * Finds the location where dump() was called and extracts the call's source snippet.
+	 * @return ?array{string, int, string}
 	 */
-	private static function findLocation(): ?array
+	private static function findDumpCallSite(): ?array
 	{
-		foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS) as $item) {
-			if (isset($item['class']) && ($item['class'] === self::class || $item['class'] === Tracy\Dumper::class)) {
-				$location = $item;
-				continue;
-			} elseif (isset($item['function'])) {
-				try {
-					$reflection = isset($item['class'])
-						? new \ReflectionMethod($item['class'], $item['function'])
-						: new \ReflectionFunction($item['function']);
-					if (
-						$reflection->isInternal()
-						|| preg_match('#\s@tracySkipLocation\s#', (string) $reflection->getDocComment())
-					) {
-						$location = $item;
-						continue;
-					}
-				} catch (\ReflectionException $e) {
-				}
-			}
-
-			break;
+		$location = Helpers::findCallerLocation();
+		if (!$location || !($lines = @file($location['file']))) { // @ - file may not be readable
+			return null;
 		}
 
-		if (isset($location['file'], $location['line']) && is_file($location['file'])) {
-			$lines = file($location['file']);
-			$line = $lines[$location['line'] - 1];
-			return [
-				$location['file'],
-				$location['line'],
-				trim(preg_match('#\w*dump(er::\w+)?\(.*\)#i', $line, $m) ? $m[0] : $line),
-			];
-		}
-
-		return null;
+		$line = $lines[$location['line'] - 1];
+		return [
+			$location['file'],
+			$location['line'],
+			trim(preg_match('#\w*dump(er::\w+)?\(.*\)#i', $line, $m) ? $m[0] : $line),
+		];
 	}
 }

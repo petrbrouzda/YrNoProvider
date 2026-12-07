@@ -1,35 +1,29 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * Nette Forms custom control example.
  */
 
-declare(strict_types=1);
 
-
-if (@!include __DIR__ . '/../vendor/autoload.php') {
+if (@!include __DIR__ . '/../vendor/autoload.php') { // @ dependencies may not be installed
 	die('Install packages using `composer install`');
 }
 
-use Nette\Forms\Form;
-use Nette\Forms\Helpers;
+use Nette\Forms\{Form, Helpers};
 use Nette\Utils\Html;
 
 
 class DateInput extends Nette\Forms\Controls\BaseControl
 {
-	/** @var string */
-	private $day = '';
-
-	private $month = '';
-
-	private $year = '';
+	private string $day = '';
+	private string $month = '';
+	private string $year = '';
 
 
 	public function __construct($label = null)
 	{
 		parent::__construct($label);
-		$this->addRule([self::class, 'validateDate'], 'Date is invalid.');
+		$this->addRule(self::validateDate(...), 'Date is invalid.');
 	}
 
 
@@ -63,9 +57,9 @@ class DateInput extends Nette\Forms\Controls\BaseControl
 
 	public function loadHttpData(): void
 	{
-		$this->day = $this->getHttpData(Form::DATA_LINE, '[day]');
-		$this->month = $this->getHttpData(Form::DATA_LINE, '[month]');
-		$this->year = $this->getHttpData(Form::DATA_LINE, '[year]');
+		$this->day = $this->getHttpData(Form::DataLine, '[day]');
+		$this->month = $this->getHttpData(Form::DataLine, '[month]');
+		$this->year = $this->getHttpData(Form::DataLine, '[year]');
 	}
 
 
@@ -88,7 +82,7 @@ class DateInput extends Nette\Forms\Controls\BaseControl
 			. Helpers::createSelectBox(
 				[1 => 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
 				[],
-				$this->month
+				$this->month,
 			)->name($name . '[month]')
 
 			. Html::el('input', [
@@ -131,7 +125,7 @@ if ($form->isSuccess()) {
 <meta charset="utf-8">
 <title>Nette Forms custom control example</title>
 <link rel="stylesheet" media="screen" href="assets/style.css" />
-<script src="https://nette.github.io/resources/js/3/netteForms.js"></script>
+<script src="https://unpkg.com/nette-forms@3"></script>
 
 <h1>Nette Forms custom control example</h1>
 

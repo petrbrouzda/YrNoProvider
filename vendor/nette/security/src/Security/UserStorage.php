@@ -1,32 +1,31 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\Security;
 
 
 /**
- * Interface for persistent storage for user object data.
+ * Persistent storage for user authentication state and identity.
  */
 interface UserStorage
 {
-	/** Log-out reason */
-	public const
-		LOGOUT_MANUAL = 1,
-		LOGOUT_INACTIVITY = 2;
+	/** @deprecated use User::LogoutManual */
+	public const LOGOUT_MANUAL = 1;
+
+	/** @deprecated use User::LogoutInactivity */
+	public const LOGOUT_INACTIVITY = 2;
 
 	/**
-	 * Sets the authenticated state of user.
+	 * Saves authenticated identity to storage.
 	 */
 	function saveAuthentication(IIdentity $identity): void;
 
 	/**
-	 * Removed authenticated state of user.
+	 * Removes authenticated state from storage.
 	 */
 	function clearAuthentication(bool $clearIdentity): void;
 

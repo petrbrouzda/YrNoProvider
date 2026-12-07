@@ -1,38 +1,35 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\DI\Definitions;
 
 use Nette;
-use Nette\DI\Helpers;
+use Nette\DI\{Definition, Helpers};
 use Nette\Utils\Type;
+use function count, sprintf;
 
 
 /**
- * Accessor definition.
+ * Definition of an accessor service backed by a generated implementation of a user-defined interface with a single get() method.
  */
 final class AccessorDefinition extends Definition
 {
-	private const METHOD_GET = 'get';
+	private const MethodGet = 'get';
 
-	/** @var Reference|null */
-	private $reference;
+	private ?Reference $reference = null;
 
 
-	/** @return static */
-	public function setImplement(string $interface)
+	public function setImplement(string $interface): static
 	{
 		if (!interface_exists($interface)) {
 			throw new Nette\InvalidArgumentException(sprintf(
 				"Service '%s': Interface '%s' not found.",
 				$this->getName(),
-				$interface
+				$interface,
 			));
 		}
 
@@ -42,22 +39,23 @@ final class AccessorDefinition extends Definition
 		if (
 			!$method
 			|| $method->isStatic()
-			|| $method->getName() !== self::METHOD_GET
+			|| $method->getName() !== self::MethodGet
 			|| count($rc->getMethods()) > 1
 		) {
 			throw new Nette\InvalidArgumentException(sprintf(
 				"Service '%s': Interface %s must have just one non-static method get().",
 				$this->getName(),
-				$interface
+				$interface,
 			));
 		} elseif ($method->getNumberOfParameters()) {
 			throw new Nette\InvalidArgumentException(sprintf(
 				"Service '%s': Method %s::get() must have no parameters.",
 				$this->getName(),
-				$interface
+				$interface,
 			));
 		}
 
+		Helpers::ensureClassType(Type::fromReflection($method), "return type of $interface::get()");
 		return parent::setType($interface);
 	}
 
@@ -68,16 +66,12 @@ final class AccessorDefinition extends Definition
 	}
 
 
-	/**
-	 * @param  string|Reference  $reference
-	 * @return static
-	 */
-	public function setReference($reference)
+	public function setReference(string|Reference $reference): static
 	{
 		if ($reference instanceof Reference) {
 			$this->reference = $reference;
 		} else {
-			$this->reference = substr($reference, 0, 1) === '@'
+			$this->reference = str_starts_with($reference, '@')
 				? new Reference(substr($reference, 1))
 				: Reference::fromType($reference);
 		}
@@ -100,32 +94,38 @@ final class AccessorDefinition extends Definition
 	public function complete(Nette\DI\Resolver $resolver): void
 	{
 		if (!$this->reference) {
-			$interface = $this->getType();
-			$method = new \ReflectionMethod($interface, self::METHOD_GET);
-			$type = Type::fromReflection($method) ?? Helpers::getReturnTypeAnnotation($method);
-			$this->setReference(Helpers::ensureClassType($type, "return type of $interface::get()"));
+			$type = $this->getType();
+			if (!$type) {
+				throw new Nette\DI\ServiceCreationException('Type is missing in definition of service.');
+			}
+
+			$method = new \ReflectionMethod($type, self::MethodGet);
+			$name = Helpers::ensureClassType(Type::fromReflection($method), "return type of $type::" . self::MethodGet . '()');
+			$this->setReference($name);
 		}
 
+		assert($this->reference !== null); // setReference() above or pre-existing
 		$this->reference = $resolver->normalizeReference($this->reference);
 	}
 
 
 	public function generateMethod(Nette\PhpGenerator\Method $method, Nette\DI\PhpGenerator $generator): void
 	{
-		$class = (new Nette\PhpGenerator\ClassType)
-			->addImplement($this->getType());
+		$type = $this->getType();
+		assert($type !== null);
 
-		$class->addProperty('container')
-			->setPrivate();
+		$class = (new Nette\PhpGenerator\ClassType)
+			->addImplement($type);
 
 		$class->addMethod('__construct')
-			->addBody('$this->container = $container;')
-			->addParameter('container')
-			->setType($generator->getClassName());
+			->addPromotedParameter('container')
+				->setPrivate()
+				->setType($generator->getClassName());
 
-		$rm = new \ReflectionMethod($this->getType(), self::METHOD_GET);
+		$rm = new \ReflectionMethod($type, self::MethodGet);
 
-		$class->addMethod(self::METHOD_GET)
+		assert($this->reference !== null);
+		$class->addMethod(self::MethodGet)
 			->setBody('return $this->container->getService(?);', [$this->reference->getValue()])
 			->setReturnType((string) Type::fromReflection($rm));
 

@@ -1,53 +1,46 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Tester.
  * Copyright (c) 2009 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Tester;
+
+use function strlen;
 
 
 /**
- * Mock files.
+ * In-memory stream wrapper for testing file operations without touching the filesystem.
  */
 class FileMock
 {
-	private const PROTOCOL = 'mock';
+	private const Protocol = 'mock';
 
-	/** @var string[] */
-	public static $files = [];
+	/** @var array<string, string> */
+	public static array $files = [];
 
-	/** @var string */
-	private $content;
+	/** @var resource used by PHP itself */
+	public $context;
 
-	/** @var int */
-	private $readingPos;
-
-	/** @var int */
-	private $writingPos;
-
-	/** @var bool */
-	private $appendMode;
-
-	/** @var bool */
-	private $isReadable;
-
-	/** @var bool */
-	private $isWritable;
+	private string $content;
+	private int $readingPos;
+	private int $writingPos;
+	private bool $appendMode;
+	private bool $isReadable;
+	private bool $isWritable;
 
 
 	/**
-	 * @return string  file name
+	 * Creates an in-memory virtual file with the given content and returns its mock:// URL.
+	 * @return string  mock:// URL usable with standard file functions
 	 */
-	public static function create(string $content = '', string $extension = null): string
+	public static function create(string $content = '', ?string $extension = null): string
 	{
 		self::register();
 
 		static $id;
-		$name = self::PROTOCOL . '://' . (++$id) . '.' . $extension;
+		$name = self::Protocol . '://' . (++$id) . '.' . $extension;
 		self::$files[$name] = $content;
 		return $name;
 	}
@@ -55,45 +48,48 @@ class FileMock
 
 	public static function register(): void
 	{
-		if (!in_array(self::PROTOCOL, stream_get_wrappers(), true)) {
-			stream_wrapper_register(self::PROTOCOL, self::class);
+		if (!in_array(self::Protocol, stream_get_wrappers(), true)) {
+			stream_wrapper_register(self::Protocol, self::class);
 		}
 	}
 
 
 	public function stream_open(string $path, string $mode): bool
 	{
-		if (!preg_match('#^([rwaxc]).*?(\+)?#', $mode, $m)) {
+		if (!preg_match('#^[rwaxc]#', $mode)) {
 			// Windows: failed to open stream: Bad file descriptor
 			// Linux: failed to open stream: Illegal seek
 			$this->warning("failed to open stream: Invalid mode '$mode'");
 			return false;
 
-		} elseif ($m[1] === 'x' && isset(self::$files[$path])) {
+		} elseif ($mode[0] === 'x' && isset(self::$files[$path])) {
 			$this->warning('failed to open stream: File exists');
 			return false;
 
-		} elseif ($m[1] === 'r' && !isset(self::$files[$path])) {
+		} elseif ($mode[0] === 'r' && !isset(self::$files[$path])) {
 			$this->warning('failed to open stream: No such file or directory');
 			return false;
 
-		} elseif ($m[1] === 'w' || $m[1] === 'x') {
+		} elseif ($mode[0] === 'w' || $mode[0] === 'x') {
 			self::$files[$path] = '';
 		}
 
-		$this->content = &self::$files[$path];
-		$this->content = (string) $this->content;
-		$this->appendMode = $m[1] === 'a';
+		// like PHP, only the first character and the presence of '+' matter; flags such as 'b' can be anywhere
+		$update = str_contains($mode, '+');
+		$tmp = &self::$files[$path];
+		$tmp = (string) $tmp;
+		$this->content = &$tmp;
+		$this->appendMode = $mode[0] === 'a';
 		$this->readingPos = 0;
-		$this->writingPos = $this->appendMode ? strlen($this->content) : 0;
-		$this->isReadable = isset($m[2]) || $m[1] === 'r';
-		$this->isWritable = isset($m[2]) || $m[1] !== 'r';
+		$this->writingPos = 0;
+		$this->isReadable = $update || $mode[0] === 'r';
+		$this->isWritable = $update || $mode[0] !== 'r';
 
 		return true;
 	}
 
 
-	public function stream_read(int $length)
+	public function stream_read(int $length): false|string
 	{
 		if (!$this->isReadable) {
 			return false;
@@ -101,15 +97,19 @@ class FileMock
 
 		$result = substr($this->content, $this->readingPos, $length);
 		$this->readingPos += strlen($result);
-		$this->writingPos += $this->appendMode ? 0 : strlen($result);
+		$this->writingPos += strlen($result);
 		return $result;
 	}
 
 
-	public function stream_write(string $data)
+	public function stream_write(string $data): false|int
 	{
 		if (!$this->isWritable) {
 			return false;
+		}
+
+		if ($this->appendMode) { // the content may have been changed through another handle
+			$this->writingPos = strlen($this->content);
 		}
 
 		$length = strlen($data);
@@ -118,6 +118,12 @@ class FileMock
 		$this->readingPos += $length;
 		$this->writingPos += $length;
 		return $length;
+	}
+
+
+	public function stream_flush(): bool
+	{
+		return true;
 	}
 
 
@@ -140,9 +146,10 @@ class FileMock
 		} elseif ($whence === SEEK_END) {
 			$offset += strlen($this->content);
 		}
+
 		if ($offset >= 0) {
 			$this->readingPos = $offset;
-			$this->writingPos = $this->appendMode ? $this->writingPos : $offset;
+			$this->writingPos = $offset;
 			return true;
 		} else {
 			return false;
@@ -157,7 +164,6 @@ class FileMock
 		}
 
 		$this->content = substr(str_pad($this->content, $size, "\x00"), 0, $size);
-		$this->writingPos = $this->appendMode ? $size : $this->writingPos;
 		return true;
 	}
 
@@ -168,16 +174,18 @@ class FileMock
 	}
 
 
+	/** @return array<string, int> */
 	public function stream_stat(): array
 	{
-		return ['mode' => 0100666, 'size' => strlen($this->content)];
+		return ['mode' => 0o100666, 'size' => strlen($this->content)];
 	}
 
 
-	public function url_stat(string $path, int $flags)
+	/** @return array<string, int>|false */
+	public function url_stat(string $path, int $flags): array|false
 	{
 		return isset(self::$files[$path])
-			? ['mode' => 0100666, 'size' => strlen(self::$files[$path])]
+			? ['mode' => 0o100666, 'size' => strlen(self::$files[$path])]
 			: false;
 	}
 
@@ -188,12 +196,13 @@ class FileMock
 	}
 
 
-	public function stream_metadata(string $path, int $option, $value): bool
+	public function stream_metadata(string $path, int $option, mixed $value): bool
 	{
-		switch ($option) {
-			case STREAM_META_TOUCH:
-				return true;
+		if ($option === STREAM_META_TOUCH) {
+			self::$files[$path] ??= '';
+			return true;
 		}
+
 		return false;
 	}
 
@@ -214,7 +223,7 @@ class FileMock
 	{
 		$bt = debug_backtrace(0, 3);
 		if (isset($bt[2]['function'])) {
-			$message = $bt[2]['function'] . '(' . @$bt[2]['args'][0] . '): ' . $message;
+			$message = $bt[2]['function'] . '(' . ($bt[2]['args'][0] ?? '') . '): ' . $message;
 		}
 
 		trigger_error($message, E_USER_WARNING);

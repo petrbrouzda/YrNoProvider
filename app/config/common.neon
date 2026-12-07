@@ -28,5 +28,8 @@ http:
 		X-Content-Type-Options: nosniff
 		X-XSS-Protection: '1; mode=block'
 
-
+tracy:
+    logSeverity: [E_WARNING, E_NOTICE]  # defaults to 0
+    strictMode: true
+        
 

@@ -1,66 +1,59 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Tester.
  * Copyright (c) 2009 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Tester\Runner;
 
-use Tester\Environment;
+use Tester\{Environment, Helpers};
 
 
 /**
- * Test runner.
+ * Discovers tests, schedules parallel jobs, and aggregates results.
  */
 class Runner
 {
-	/** @var string[]  paths to test files/directories */
-	public $paths = [];
+	/** @var list<string>  paths to test files/directories */
+	public array $paths = [];
 
-	/** @var string[] */
-	public $ignoreDirs = ['vendor'];
+	/** @var list<string> */
+	public array $ignoreDirs = ['vendor'];
+	public int $threadCount = 1;
 
-	/** @var int  run in parallel threads */
-	public $threadCount = 1;
+	/** time limit for a single test in seconds, overridable by @timeout annotation; null = no limit */
+	public ?float $timeout = null;
+	public TestHandler $testHandler;
 
-	/** @var TestHandler */
-	public $testHandler;
+	/** @var list<OutputHandler> */
+	public array $outputHandlers = [];
+	public bool $stopOnFail = false;
 
-	/** @var OutputHandler[] */
-	public $outputHandlers = [];
-
-	/** @var bool */
-	public $stopOnFail = false;
-
-	/** @var PhpInterpreter */
-	private $interpreter;
-
-	/** @var array */
-	private $envVars = [];
+	/** @var array<string, string>  environment variables for test processes */
+	private array $envVars = [];
 
 	/** @var Job[] */
-	private $jobs;
+	private array $jobs;
 
-	/** @var bool */
-	private $interrupted = false;
+	/** @var \WeakMap<Job, \Closure(Job): void>  jobs finished by a callback instead of test assessment */
+	private \WeakMap $jobCallbacks;
+	private bool $interrupted = false;
+	private ?string $tempDir = null;
+	private bool $result;
 
-	/** @var string|null */
-	private $tempDir;
-
-	/** @var bool */
-	private $result;
-
-	/** @var array */
-	private $lastResults = [];
+	/** @var array<string, int>  test signature => result (Test::Prepared|Passed|Failed|Skipped) */
+	private array $lastResults = [];
+	private int $jobCount = 0;
+	private int $finishedCount = 0;
+	private int $testCount = 0;
 
 
-	public function __construct(PhpInterpreter $interpreter)
-	{
-		$this->interpreter = $interpreter;
+	public function __construct(
+		private PhpInterpreter $interpreter,
+	) {
 		$this->testHandler = new TestHandler($this);
+		$this->jobCallbacks = new \WeakMap;
 	}
 
 
@@ -70,13 +63,14 @@ class Runner
 	}
 
 
+	/** @return array<string, string> */
 	public function getEnvironmentVariables(): array
 	{
 		return $this->envVars;
 	}
 
 
-	public function addPhpIniOption(string $name, string $value = null): void
+	public function addPhpIniOption(string $name, ?string $value = null): void
 	{
 		$this->interpreter = $this->interpreter->withPhpIniOption($name, $value);
 	}
@@ -84,17 +78,6 @@ class Runner
 
 	public function setTempDirectory(?string $path): void
 	{
-		if ($path !== null) {
-			if (!is_dir($path) || !is_writable($path)) {
-				throw new \RuntimeException("Path '$path' is not a writable directory.");
-			}
-
-			$path = realpath($path) . DIRECTORY_SEPARATOR . 'Tester';
-			if (!is_dir($path) && @mkdir($path) === false && !is_dir($path)) {  // @ - directory may exist
-				throw new \RuntimeException("Cannot create '$path' directory.");
-			}
-		}
-
 		$this->tempDir = $path;
 		$this->testHandler->setTempDirectory($path);
 	}
@@ -112,49 +95,78 @@ class Runner
 			$handler->begin();
 		}
 
-		$this->jobs = $running = [];
-		foreach ($this->paths as $path) {
-			$this->findTests($path);
-		}
-
-		if ($this->tempDir) {
-			usort($this->jobs, function (Job $a, Job $b): int {
-				return $this->getLastResult($a->getTest()) - $this->getLastResult($b->getTest());
-			});
-		}
-
-		$threads = range(1, $this->threadCount);
-
-		$this->installInterruptHandler();
-		$async = $this->threadCount > 1 && count($this->jobs) > 1;
-
-		while (($this->jobs || $running) && !$this->isInterrupted()) {
-			while ($threads && $this->jobs) {
-				$running[] = $job = array_shift($this->jobs);
-				$job->setEnvironmentVariable(Environment::THREAD, (string) array_shift($threads));
-				$job->run($async ? $job::RUN_ASYNC : 0);
+		$running = [];
+		try {
+			$this->jobs = [];
+			$this->finishedCount = $this->jobCount = $this->testCount = 0;
+			foreach ($this->paths as $path) {
+				$this->findTests($path);
 			}
 
-			if ($async) {
-				usleep(Job::RUN_USLEEP); // stream_select() doesn't work with proc_open()
+			if ($this->tempDir) {
+				usort(
+					$this->jobs,
+					fn(Job $a, Job $b): int => $this->getLastResult($a->getTest()) - $this->getLastResult($b->getTest()),
+				);
 			}
 
-			foreach ($running as $key => $job) {
-				if ($this->isInterrupted()) {
-					break 2;
+			$threads = range(1, $this->threadCount);
+			$async = $this->threadCount > 1;
+
+			// once interrupted, no new job is started, but the running ones are finished and assessed
+			while (($this->jobs && !$this->interrupted) || $running) {
+				while ($threads && $this->jobs && !$this->interrupted) {
+					$running[] = $job = array_shift($this->jobs);
+					$job->setEnvironmentVariable(Environment::VariableThread, (string) array_shift($threads));
+					foreach ($this->outputHandlers as $handler) {
+						if (method_exists($handler, 'jobStarted')) {
+							$handler->jobStarted($job);
+						}
+					}
+					$job->run(async: $async);
 				}
 
-				if (!$job->isRunning()) {
-					$threads[] = $job->getEnvironmentVariable(Environment::THREAD);
-					$this->testHandler->assess($job);
-					unset($running[$key]);
+				if ($async) {
+					foreach ($this->outputHandlers as $handler) {
+						if (method_exists($handler, 'tick')) {
+							$handler->tick($running);
+						}
+					}
+
+					Job::waitForActivity($running);
+				}
+
+				foreach ($running as $key => $job) {
+					if (!$job->isRunning()) {
+						$threads[] = $job->getEnvironmentVariable(Environment::VariableThread);
+						$this->finishedCount++;
+						unset($running[$key]);
+						if (isset($this->jobCallbacks[$job])) {
+							($this->jobCallbacks[$job])($job);
+							unset($this->jobCallbacks[$job]);
+						} else {
+							$this->testHandler->assess($job);
+						}
+					}
 				}
 			}
-		}
-		$this->removeInterruptHandler();
+		} finally {
+			foreach ($running as $job) {
+				$job->terminate();
+			}
 
-		foreach ($this->outputHandlers as $handler) {
-			$handler->end();
+			$error = null;
+			foreach ($this->outputHandlers as $handler) {
+				try {
+					$handler->end();
+				} catch (\Throwable $e) {
+					$error ??= $e;
+				}
+			}
+
+			if ($error) {
+				throw $error;
+			}
 		}
 
 		return $this->result;
@@ -172,6 +184,7 @@ class Runner
 				if (in_array(basename($dir), $this->ignoreDirs, true)) {
 					continue;
 				}
+
 				$this->findTests($dir);
 			}
 
@@ -181,7 +194,7 @@ class Runner
 		} else {
 			foreach (glob(str_replace('[', '[[]', $path)) ?: [] as $file) {
 				if (is_file($file)) {
-					$this->testHandler->initiate(realpath($file));
+					$this->testHandler->initiate(realpath($file) ?: $file);
 				}
 			}
 		}
@@ -189,16 +202,23 @@ class Runner
 
 
 	/**
-	 * Appends new job to queue.
+	 * Appends new job to queue. When $onFinished is given, the job is not assessed as a test;
+	 * the callback receives the finished Job instead (used e.g. for TestCase methods discovery).
+	 * @param  ?\Closure(Job): void  $onFinished
 	 */
-	public function addJob(Job $job): void
+	public function addJob(Job $job, ?\Closure $onFinished = null): void
 	{
 		$this->jobs[] = $job;
+		$this->jobCount++;
+		if ($onFinished) {
+			$this->jobCallbacks[$job] = $onFinished;
+		}
 	}
 
 
 	public function prepareTest(Test $test): void
 	{
+		$this->testCount++;
 		foreach ($this->outputHandlers as $handler) {
 			$handler->prepare($test);
 		}
@@ -206,11 +226,11 @@ class Runner
 
 
 	/**
-	 * Writes to output handlers.
+	 * Notifies all output handlers that a test has finished, updates the result cache, and stops on failure if configured.
 	 */
 	public function finishTest(Test $test): void
 	{
-		$this->result = $this->result && ($test->getResult() !== Test::FAILED);
+		$this->result = $this->result && ($test->getResult() !== Test::Failed);
 
 		foreach ($this->outputHandlers as $handler) {
 			$handler->finish($test);
@@ -223,7 +243,7 @@ class Runner
 			}
 		}
 
-		if ($this->stopOnFail && $test->getResult() === Test::FAILED) {
+		if ($this->stopOnFail && $test->getResult() === Test::Failed) {
 			$this->interrupted = true;
 		}
 	}
@@ -235,38 +255,24 @@ class Runner
 	}
 
 
-	private function installInterruptHandler(): void
+	public function getJobCount(): int
 	{
-		if (function_exists('pcntl_signal')) {
-			pcntl_signal(SIGINT, function (): void {
-				pcntl_signal(SIGINT, SIG_DFL);
-				$this->interrupted = true;
-			});
-		} elseif (function_exists('sapi_windows_set_ctrl_handler') && PHP_SAPI === 'cli') {
-			sapi_windows_set_ctrl_handler(function () {
-				$this->interrupted = true;
-			});
-		}
+		return $this->jobCount;
 	}
 
 
-	private function removeInterruptHandler(): void
+	public function getFinishedCount(): int
 	{
-		if (function_exists('pcntl_signal')) {
-			pcntl_signal(SIGINT, SIG_DFL);
-		} elseif (function_exists('sapi_windows_set_ctrl_handler') && PHP_SAPI === 'cli') {
-			sapi_windows_set_ctrl_handler(null);
-		}
+		return $this->finishedCount;
 	}
 
 
-	private function isInterrupted(): bool
+	/**
+	 * Returns the number of discovered tests, including those skipped during initiation.
+	 */
+	public function getTestCount(): int
 	{
-		if (function_exists('pcntl_signal_dispatch')) {
-			pcntl_signal_dispatch();
-		}
-
-		return $this->interrupted;
+		return $this->testCount;
 	}
 
 
@@ -279,10 +285,10 @@ class Runner
 
 		$file = $this->getLastResultFilename($test);
 		if (is_file($file)) {
-			return $this->lastResults[$signature] = (int) file_get_contents($file);
+			return $this->lastResults[$signature] = (int) Helpers::readFile($file);
 		}
 
-		return $this->lastResults[$signature] = Test::PREPARED;
+		return $this->lastResults[$signature] = Test::Prepared;
 	}
 
 

@@ -1,186 +1,207 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\Forms;
 
 use Nette;
 use Nette\Utils\ArrayHash;
+use Stringable;
+use function array_key_exists, func_get_args, is_object;
 
 
 /**
  * Container for form controls.
  *
- * @property   ArrayHash $values
- * @property-read \Iterator $controls
- * @property-read Form|null $form
+ * @property-read string $name
+ * @property   ArrayHash<mixed> $values
+ * @property-read iterable<string,Control> $controls
+ * @property-read ?Form $form
+ * @implements \ArrayAccess<string|int, Nette\ComponentModel\IComponent>
  */
 class Container extends Nette\ComponentModel\Container implements \ArrayAccess
 {
+	use Nette\SmartObject {
+		__call as private callEvent;
+	}
 	use Nette\ComponentModel\ArrayAccess;
 
-	private const ARRAY = 'array';
+	public const Array = 'array';
 
 	/**
 	 * Occurs when the form was validated
-	 * @var array<callable(self, array|object): void|callable(array|object): void>
+	 * @var array<callable(static, mixed[]|object): void | callable(mixed[]|object): void>
 	 */
-	public $onValidate = [];
+	public array $onValidate = [];
+	protected ?ControlGroup $currentGroup = null;
 
-	/** @var ControlGroup|null */
-	protected $currentGroup;
-
-	/** @var callable[]  extension methods */
-	private static $extMethods = [];
-
-	/** @var ?bool */
-	private $validated = false;
-
-	/** @var ?string */
-	private $mappedType;
+	/** @var array<string, callable(static, never, never, never, never, never, never, never, never, never): mixed> */
+	private static array $extMethods = [];
+	private ?bool $validated = false;
+	private ?string $mappedType = null;
 
 
 	/********************* data exchange ****************d*g**/
 
 
 	/**
-	 * Fill-in with default values.
-	 * @param  array|object  $data
-	 * @return static
+	 * Populates controls with default values. Has no effect on submitted forms.
+	 * @param iterable<mixed>|\stdClass  $values
 	 */
-	public function setDefaults($data, bool $erase = false)
+	public function setDefaults(array|object $values, bool $erase = false): static
 	{
-		$form = $this->getForm(false);
-		if (!$form || !$form->isAnchored() || !$form->isSubmitted()) {
-			$this->setValues($data, $erase);
-		}
+		$form = $this->getForm(throw: false);
+		$this->setValues($values, $erase, $form?->isAnchored() && $form->isSubmitted());
 		return $this;
 	}
 
 
 	/**
-	 * Fill-in with values.
-	 * @param  array|object  $data
-	 * @return static
+	 * Fills controls with values.
+	 * @param iterable<mixed>|\stdClass  $values
 	 * @internal
 	 */
-	public function setValues($data, bool $erase = false)
+	public function setValues(array|object $values, bool $erase = false, bool $onlyDisabled = false): static
 	{
-		if ($data instanceof \Traversable) {
-			$values = iterator_to_array($data);
-
-		} elseif (is_object($data) || is_array($data) || $data === null) {
-			$values = (array) $data;
-
-		} else {
-			throw new Nette\InvalidArgumentException(sprintf('First parameter must be an array or object, %s given.', gettype($data)));
+		if (is_object($values) && !($values instanceof \Traversable || $values instanceof \stdClass)) {
+			trigger_error(
+				__METHOD__ . ': argument should be array|Traversable|stdClass, ' . get_debug_type($values) . ' given.',
+				E_USER_DEPRECATED,
+			);
 		}
+
+		$values = $values instanceof \Traversable
+			? iterator_to_array($values)
+			: (array) $values;
 
 		foreach ($this->getComponents() as $name => $control) {
 			if ($control instanceof Control) {
-				if (array_key_exists($name, $values)) {
-					$control->setValue($values[$name]);
-
-				} elseif ($erase) {
-					$control->setValue(null);
+				if ((array_key_exists($name, $values) && (!$onlyDisabled || $control->isDisabled())) || $erase) {
+					$control->setValue($values[$name] ?? null);
 				}
-
 			} elseif ($control instanceof self) {
-				if (array_key_exists($name, $values)) {
-					$control->setValues($values[$name], $erase);
-
-				} elseif ($erase) {
-					$control->setValues([], $erase);
+				if (isset($values[$name]) || $erase) {
+					$control->setValues($values[$name] ?? [], $erase, $onlyDisabled);
 				}
 			}
 		}
+
 		return $this;
 	}
 
 
 	/**
 	 * Returns the values submitted by the form.
-	 * @param  string|object|null  $returnType  'array' for array
-	 * @param  Control[]|null  $controls
-	 * @return object|array
+	 * @template T of object
+	 * @param  class-string<T>|T|'array'|null  $returnType
+	 * @param  ?list<Control|self>  $controls
+	 * @return ($returnType is 'array' ? array<int|string, mixed> : ($returnType is class-string<T>|T ? T : ArrayHash<mixed>))
 	 */
-	public function getValues($returnType = null, array $controls = null)
+	public function getValues(string|object|null $returnType = null, ?array $controls = null): object|array
 	{
-		$form = $this->getForm(false);
+		$form = $this->getForm(throw: false);
 		if ($form && ($submitter = $form->isSubmitted())) {
 			if ($this->validated === null) {
-				throw new Nette\InvalidStateException('You cannot call getValues() during the validation process. Use getUnsafeValues() instead.');
+				throw new Nette\InvalidStateException('You cannot call getValues() during the validation process. Use getUntrustedValues() instead.');
 
 			} elseif (!$this->isValid()) {
 				trigger_error(__METHOD__ . "() invoked but the form is not valid (form '{$this->getName()}').", E_USER_WARNING);
 			}
+
 			if ($controls === null && $submitter instanceof SubmitterControl) {
 				$controls = $submitter->getValidationScope();
+				if ($controls !== null && !in_array($this, $controls, true)) {
+					$scope = $this;
+					while (($scope = $scope->getParent()) instanceof self) {
+						if (in_array($scope, $controls, true)) {
+							$controls[] = $this;
+							break;
+						}
+					}
+				}
 			}
 		}
-		$returnType = $returnType === true ? self::ARRAY : $returnType;
-		return $this->getUnsafeValues($returnType, $controls);
+
+		return $this->getUntrustedValues($returnType, $controls);
 	}
 
 
 	/**
 	 * Returns the potentially unvalidated values submitted by the form.
-	 * @param  string|object|null  $returnType  'array' for array
-	 * @param  Control[]|null  $controls
-	 * @return object|array
+	 * @template T of object
+	 * @param  class-string<T>|T|'array'|null  $returnType
+	 * @param  ?list<Control|self>  $controls
+	 * @return ($returnType is 'array' ? array<int|string, mixed> : ($returnType is class-string<T>|T ? T : ArrayHash<mixed>))
 	 */
-	public function getUnsafeValues($returnType, array $controls = null)
+	public function getUntrustedValues(string|object|null $returnType = null, ?array $controls = null): object|array
 	{
 		if (is_object($returnType)) {
-			$obj = $returnType;
-			$rc = new \ReflectionClass($obj);
+			$resultObj = $returnType;
+			$properties = (new \ReflectionClass($resultObj))->getProperties();
 
 		} else {
-			$returnType = ($returnType ?? $this->mappedType ?? ArrayHash::class);
-			$rc = new \ReflectionClass($returnType === self::ARRAY ? \stdClass::class : $returnType);
-			if ($rc->hasMethod('__construct') && $rc->getMethod('__construct')->getNumberOfRequiredParameters()) {
-				$obj = new \stdClass;
-				$useConstructor = true;
+			$returnType ??= $this->mappedType ?? ArrayHash::class;
+			/** @var class-string|'array' $returnType */
+			$rc = new \ReflectionClass($returnType === self::Array ? \stdClass::class : $returnType);
+			$constructor = $rc->hasMethod('__construct') ? $rc->getMethod('__construct') : null;
+			if ($constructor?->getNumberOfRequiredParameters()) {
+				$resultObj = new \stdClass;
+				$properties = $constructor->getParameters();
 			} else {
-				$obj = $rc->newInstance();
+				$constructor = null;
+				$resultObj = $rc->newInstance();
+				$properties = $rc->getProperties();
 			}
 		}
 
+		$properties = array_combine(array_map(fn($p) => $p->getName(), $properties), $properties);
+
 		foreach ($this->getComponents() as $name => $control) {
-			$allowed = $controls === null || in_array($control, $controls, true);
+			$allowed = $controls === null || in_array($this, $controls, true) || in_array($control, $controls, true);
 			$name = (string) $name;
+			$property = $properties[$name] ?? null;
 			if (
 				$control instanceof Control
 				&& $allowed
 				&& !$control->isOmitted()
 			) {
-				$obj->$name = $control->getValue();
+				$resultObj->$name = Helpers::tryEnumConversion($control->getValue(), $property);
 
 			} elseif ($control instanceof self) {
-				$type = $returnType === self::ARRAY && !$control->mappedType
-					? self::ARRAY
-					: ($rc->hasProperty($name) ? Nette\Utils\Reflection::getPropertyType($rc->getProperty($name)) : null);
-				$obj->$name = $control->getUnsafeValues($type, $allowed ? null : $controls);
+				$type = $returnType === self::Array && !$control->mappedType
+					? self::Array
+					: ($property ? Helpers::getSingleType($property) : null);
+				$resultObj->$name = $control->getUntrustedValues($type, $allowed ? null : $controls);
 			}
 		}
 
-		if (isset($useConstructor)) {
-			return new $returnType(...(array) $obj);
-		}
-
-		return $returnType === self::ARRAY
-			? (array) $obj
-			: $obj;
+		return match (true) {
+			isset($constructor) => new $returnType(...(array) $resultObj),
+			$returnType === self::Array => (array) $resultObj,
+			default => $resultObj,
+		};
 	}
 
 
-	/** @return static */
-	public function setMappedType(string $type)
+	/**
+	 * @param  ?list<Control|self>  $controls
+	 * @return object|mixed[]
+	 * @deprecated use getUntrustedValues()
+	 */
+	public function getUnsafeValues(string|object|null $returnType, ?array $controls = null): object|array
+	{
+		return $this->getUntrustedValues($returnType, $controls);
+	}
+
+
+	/**
+	 * Sets the default class used when getValues() is called without an explicit type.
+	 * @param class-string  $type
+	 */
+	public function setMappedType(string $type): static
 	{
 		$this->mappedType = $type;
 		return $this;
@@ -191,7 +212,7 @@ class Container extends Nette\ComponentModel\Container implements \ArrayAccess
 
 
 	/**
-	 * Is form valid?
+	 * Checks whether all controls pass validation.
 	 */
 	public function isValid(): bool
 	{
@@ -202,17 +223,19 @@ class Container extends Nette\ComponentModel\Container implements \ArrayAccess
 			if ($this->getErrors()) {
 				return false;
 			}
+
 			$this->validate();
 		}
+
 		return !$this->getErrors();
 	}
 
 
 	/**
 	 * Performs the server side validation.
-	 * @param  Control[]|null  $controls
+	 * @param  (Control|self)[]|null  $controls
 	 */
-	public function validate(array $controls = null): void
+	public function validate(?array $controls = null): void
 	{
 		$this->validated = null;
 		foreach ($controls ?? $this->getComponents() as $control) {
@@ -220,46 +243,69 @@ class Container extends Nette\ComponentModel\Container implements \ArrayAccess
 				$control->validate();
 			}
 		}
+
 		$this->validated = true;
 
 		foreach ($this->onValidate as $handler) {
-			$params = Nette\Utils\Callback::toReflection($handler)->getParameters();
-			$types = array_map([Nette\Utils\Reflection::class, 'getParameterType'], $params);
-			$args = isset($types[0]) && !$this instanceof $types[0]
-				? [$this->getUnsafeValues($types[0])]
-				: [$this, isset($params[1]) ? $this->getUnsafeValues($types[1]) : null];
-			$handler(...$args);
+			$handler(...$this->resolveHandlerArguments($handler, untrusted: true));
 		}
 	}
 
 
 	/**
+	 * Resolves arguments of an event handler by the types of its first two parameters.
+	 * @return list<mixed>
+	 */
+	protected function resolveHandlerArguments(
+		callable $handler,
+		?SubmitterControl $button = null,
+		bool $untrusted = false,
+	): array
+	{
+		$args = [];
+		foreach (array_slice(Nette\Utils\Callback::toReflection($handler)->getParameters(), 0, 2) as $i => $param) {
+			$type = Helpers::getSingleType($param);
+			$args[] = match (true) {
+				!$type && !$i => $button ?? $this,
+				$type && $this instanceof $type => $this,
+				$type && $button instanceof $type => $button,
+				$untrusted => $this->getUntrustedValues($type),
+				default => $this->getValues($type),
+			};
+		}
+
+		return $args;
+	}
+
+
+	/**
 	 * Returns all validation errors.
+	 * @return list<string|Stringable>
 	 */
 	public function getErrors(): array
 	{
 		$errors = [];
 		foreach ($this->getControls() as $control) {
-			$errors = array_merge($errors, $control->getErrors());
+			$errors = [...$errors, ...$control->getErrors()];
 		}
-		return array_unique($errors);
+
+		return array_values(array_unique($errors));
 	}
 
 
 	/********************* form building ****************d*g**/
 
 
-	/** @return static */
-	public function setCurrentGroup(ControlGroup $group = null)
+	/**
+	 * Sets the group that newly added controls will be assigned to.
+	 */
+	public function setCurrentGroup(?ControlGroup $group = null): static
 	{
 		$this->currentGroup = $group;
 		return $this;
 	}
 
 
-	/**
-	 * Returns current group.
-	 */
 	public function getCurrentGroup(): ?ControlGroup
 	{
 		return $this->currentGroup;
@@ -267,31 +313,45 @@ class Container extends Nette\ComponentModel\Container implements \ArrayAccess
 
 
 	/**
-	 * Adds the specified component to the IContainer.
-	 * @return static
+	 * Adds a component and assigns it to the current group if one is set.
 	 * @throws Nette\InvalidStateException
 	 */
-	public function addComponent(Nette\ComponentModel\IComponent $component, ?string $name, string $insertBefore = null)
+	public function addComponent(
+		Nette\ComponentModel\IComponent $component,
+		?string $name,
+		?string $insertBefore = null,
+	): static
 	{
 		parent::addComponent($component, $name, $insertBefore);
-		if ($this->currentGroup !== null) {
-			$this->currentGroup->add($component);
+		if ($component instanceof Control || $component instanceof self) {
+			$this->currentGroup?->add($component);
 		}
+
 		return $this;
 	}
 
 
 	/**
 	 * Iterates over all form controls.
+	 * @return iterable<string, Control>
 	 */
-	public function getControls(): \Iterator
+	public function getControls(): iterable
 	{
-		return $this->getComponents(true, Control::class);
+		return Nette\Utils\Iterables::repeatable(function () {
+			foreach ($this->getComponentTree() as $component) {
+				if ($component instanceof Control) {
+					$name = $component->getName();
+					assert($name !== null);
+					yield $name => $component;
+				}
+			}
+		});
 	}
 
 
 	/**
 	 * Returns form.
+	 * @return ($throw is true ? Form : ?Form)
 	 */
 	public function getForm(bool $throw = true): ?Form
 	{
@@ -304,9 +364,13 @@ class Container extends Nette\ComponentModel\Container implements \ArrayAccess
 
 	/**
 	 * Adds single-line text input control to the form.
-	 * @param  string|object  $label
 	 */
-	public function addText(string $name, $label = null, int $cols = null, int $maxLength = null): Controls\TextInput
+	public function addText(
+		string $name,
+		string|Stringable|null $label = null,
+		?int $cols = null,
+		?int $maxLength = null,
+	): Controls\TextInput
 	{
 		return $this[$name] = (new Controls\TextInput($label, $maxLength))
 			->setHtmlAttribute('size', $cols);
@@ -315,14 +379,14 @@ class Container extends Nette\ComponentModel\Container implements \ArrayAccess
 
 	/**
 	 * Adds single-line text input control used for sensitive input such as passwords.
-	 * @param  string|object  $label
 	 */
 	public function addPassword(
 		string $name,
-		$label = null,
-		int $cols = null,
-		int $maxLength = null
-	): Controls\TextInput {
+		string|Stringable|null $label = null,
+		?int $cols = null,
+		?int $maxLength = null,
+	): Controls\TextInput
+	{
 		return $this[$name] = (new Controls\TextInput($label, $maxLength))
 			->setHtmlAttribute('size', $cols)
 			->setHtmlType('password');
@@ -331,62 +395,115 @@ class Container extends Nette\ComponentModel\Container implements \ArrayAccess
 
 	/**
 	 * Adds multi-line text input control to the form.
-	 * @param  string|object  $label
 	 */
-	public function addTextArea(string $name, $label = null, int $cols = null, int $rows = null): Controls\TextArea
+	public function addTextArea(
+		string $name,
+		string|Stringable|null $label = null,
+		?int $cols = null,
+		?int $rows = null,
+	): Controls\TextArea
 	{
 		return $this[$name] = (new Controls\TextArea($label))
-			->setHtmlAttribute('cols', $cols)->setHtmlAttribute('rows', $rows);
+			->setHtmlAttribute('cols', $cols)
+			->setHtmlAttribute('rows', $rows);
 	}
 
 
 	/**
-	 * Adds input for email.
-	 * @param  string|object  $label
+	 * Adds a text input with built-in email validation.
 	 */
-	public function addEmail(string $name, $label = null): Controls\TextInput
+	public function addEmail(
+		string $name,
+		string|Stringable|null $label = null,
+		int $maxLength = 255,
+	): Controls\TextInput
 	{
-		return $this[$name] = (new Controls\TextInput($label))
-			->addRule(Form::EMAIL);
+		return $this[$name] = (new Controls\TextInput($label, $maxLength))
+			->addRule(Form::Email);
 	}
 
 
 	/**
-	 * Adds input for integer.
-	 * @param  string|object  $label
+	 * Adds a text input with built-in integer validation.
 	 */
-	public function addInteger(string $name, $label = null): Controls\TextInput
+	public function addInteger(string $name, string|Stringable|null $label = null): Controls\TextInput
 	{
 		return $this[$name] = (new Controls\TextInput($label))
 			->setNullable()
-			->addRule(Form::INTEGER);
+			->addRule(Form::Integer);
+	}
+
+
+	/**
+	 * Adds a numeric input with built-in float validation.
+	 */
+	public function addFloat(string $name, string|Stringable|null $label = null): Controls\TextInput
+	{
+		return $this[$name] = (new Controls\TextInput($label))
+			->setNullable()
+			->setHtmlType('number')
+			->setHtmlAttribute('step', 'any')
+			->addRule(Form::Float);
+	}
+
+
+	/**
+	 * Adds input for date selection.
+	 */
+	public function addDate(string $name, string|Stringable|null $label = null): Controls\DateTimeControl
+	{
+		return $this[$name] = new Controls\DateTimeControl($label, Controls\DateTimeControl::TypeDate);
+	}
+
+
+	/**
+	 * Adds input for time selection.
+	 */
+	public function addTime(
+		string $name,
+		string|Stringable|null $label = null,
+		bool $withSeconds = false,
+	): Controls\DateTimeControl
+	{
+		return $this[$name] = new Controls\DateTimeControl($label, Controls\DateTimeControl::TypeTime, $withSeconds);
+	}
+
+
+	/**
+	 * Adds input for date and time selection.
+	 */
+	public function addDateTime(
+		string $name,
+		string|Stringable|null $label = null,
+		bool $withSeconds = false,
+	): Controls\DateTimeControl
+	{
+		return $this[$name] = new Controls\DateTimeControl($label, Controls\DateTimeControl::TypeDateTime, $withSeconds);
 	}
 
 
 	/**
 	 * Adds control that allows the user to upload files.
-	 * @param  string|object  $label
 	 */
-	public function addUpload(string $name, $label = null): Controls\UploadControl
+	public function addUpload(string $name, string|Stringable|null $label = null): Controls\UploadControl
 	{
-		return $this[$name] = new Controls\UploadControl($label, false);
+		return $this[$name] = new Controls\UploadControl($label);
 	}
 
 
 	/**
 	 * Adds control that allows the user to upload multiple files.
-	 * @param  string|object  $label
 	 */
-	public function addMultiUpload(string $name, $label = null): Controls\UploadControl
+	public function addMultiUpload(string $name, string|Stringable|null $label = null): Controls\UploadControl
 	{
-		return $this[$name] = new Controls\UploadControl($label, true);
+		return $this[$name] = new Controls\UploadControl($label, multiple: true);
 	}
 
 
 	/**
 	 * Adds hidden form control used to store a non-displayed value.
 	 */
-	public function addHidden(string $name, $default = null): Controls\HiddenField
+	public function addHidden(string $name, mixed $default = null): Controls\HiddenField
 	{
 		return $this[$name] = (new Controls\HiddenField)
 			->setDefaultValue($default);
@@ -395,9 +512,8 @@ class Container extends Nette\ComponentModel\Container implements \ArrayAccess
 
 	/**
 	 * Adds check box control to the form.
-	 * @param  string|object  $caption
 	 */
-	public function addCheckbox(string $name, $caption = null): Controls\Checkbox
+	public function addCheckbox(string $name, string|Stringable|null $caption = null): Controls\Checkbox
 	{
 		return $this[$name] = new Controls\Checkbox($caption);
 	}
@@ -405,9 +521,13 @@ class Container extends Nette\ComponentModel\Container implements \ArrayAccess
 
 	/**
 	 * Adds set of radio button controls to the form.
-	 * @param  string|object  $label
+	 * @param ?mixed[]  $items
 	 */
-	public function addRadioList(string $name, $label = null, array $items = null): Controls\RadioList
+	public function addRadioList(
+		string $name,
+		string|Stringable|null $label = null,
+		?array $items = null,
+	): Controls\RadioList
 	{
 		return $this[$name] = new Controls\RadioList($label, $items);
 	}
@@ -415,9 +535,13 @@ class Container extends Nette\ComponentModel\Container implements \ArrayAccess
 
 	/**
 	 * Adds set of checkbox controls to the form.
-	 * @param  string|object  $label
+	 * @param ?mixed[]  $items
 	 */
-	public function addCheckboxList(string $name, $label = null, array $items = null): Controls\CheckboxList
+	public function addCheckboxList(
+		string $name,
+		string|Stringable|null $label = null,
+		?array $items = null,
+	): Controls\CheckboxList
 	{
 		return $this[$name] = new Controls\CheckboxList($label, $items);
 	}
@@ -425,9 +549,14 @@ class Container extends Nette\ComponentModel\Container implements \ArrayAccess
 
 	/**
 	 * Adds select box control that allows single item selection.
-	 * @param  string|object  $label
+	 * @param ?mixed[]  $items
 	 */
-	public function addSelect(string $name, $label = null, array $items = null, int $size = null): Controls\SelectBox
+	public function addSelect(
+		string $name,
+		string|Stringable|null $label = null,
+		?array $items = null,
+		?int $size = null,
+	): Controls\SelectBox
 	{
 		return $this[$name] = (new Controls\SelectBox($label, $items))
 			->setHtmlAttribute('size', $size > 1 ? $size : null);
@@ -436,34 +565,51 @@ class Container extends Nette\ComponentModel\Container implements \ArrayAccess
 
 	/**
 	 * Adds select box control that allows multiple item selection.
-	 * @param  string|object  $label
+	 * @param ?mixed[]  $items
 	 */
 	public function addMultiSelect(
 		string $name,
-		$label = null,
-		array $items = null,
-		int $size = null
-	): Controls\MultiSelectBox {
+		string|Stringable|null $label = null,
+		?array $items = null,
+		?int $size = null,
+	): Controls\MultiSelectBox
+	{
 		return $this[$name] = (new Controls\MultiSelectBox($label, $items))
 			->setHtmlAttribute('size', $size > 1 ? $size : null);
 	}
 
 
 	/**
-	 * Adds button used to submit form.
-	 * @param  string|object  $caption
+	 * Adds an HTML color picker returning a hex color string (e.g. '#336699').
 	 */
-	public function addSubmit(string $name, $caption = null): Controls\SubmitButton
+	public function addColor(string $name, string|Stringable|null $label = null): Controls\ColorPicker
 	{
-		return $this[$name] = new Controls\SubmitButton($caption);
+		return $this[$name] = new Controls\ColorPicker($label);
+	}
+
+
+	/**
+	 * Adds button used to submit form.
+	 * @param (\Closure(Controls\SubmitButton, mixed[]|object): void | \Closure(static, mixed[]|object): void | \Closure(mixed[]|object): void)  $onSubmit
+	 */
+	public function addSubmit(
+		string $name,
+		string|Stringable|null $caption = null,
+		?\Closure $onSubmit = null,
+	): Controls\SubmitButton
+	{
+		$control = $this[$name] = new Controls\SubmitButton($caption);
+		if ($onSubmit) {
+			$control->onClick[] = $onSubmit;
+		}
+		return $control;
 	}
 
 
 	/**
 	 * Adds push buttons with no default behavior.
-	 * @param  string|object  $caption
 	 */
-	public function addButton(string $name, $caption = null): Controls\Button
+	public function addButton(string $name, string|Stringable|null $caption = null): Controls\Button
 	{
 		return $this[$name] = new Controls\Button($caption);
 	}
@@ -471,10 +617,10 @@ class Container extends Nette\ComponentModel\Container implements \ArrayAccess
 
 	/**
 	 * Adds graphical button used to submit form.
-	 * @param  string  $src  URI of the image
-	 * @param  string  $alt  alternate text for the image
+	 * @param  string|null  $src  URI of the image
+	 * @param  string|null  $alt  alternate text for the image
 	 */
-	public function addImageButton(string $name, string $src = null, string $alt = null): Controls\ImageButton
+	public function addImageButton(string $name, ?string $src = null, ?string $alt = null): Controls\ImageButton
 	{
 		return $this[$name] = new Controls\ImageButton($src, $alt);
 	}
@@ -488,16 +634,13 @@ class Container extends Nette\ComponentModel\Container implements \ArrayAccess
 
 
 	/**
-	 * Adds naming container to the form.
-	 * @param  string|int  $name
+	 * Adds a named sub-container for grouping related controls.
 	 */
-	public function addContainer($name): self
+	public function addContainer(string|int $name): self
 	{
 		$control = new self;
 		$control->currentGroup = $this->currentGroup;
-		if ($this->currentGroup !== null) {
-			$this->currentGroup->add($control);
-		}
+		$this->currentGroup?->add($control);
 		return $this[$name] = $control;
 	}
 
@@ -505,20 +648,28 @@ class Container extends Nette\ComponentModel\Container implements \ArrayAccess
 	/********************* extension methods ****************d*g**/
 
 
+	/**
+	 * @param  mixed[]  $args
+	 * @return mixed
+	 */
 	public function __call(string $name, array $args)
 	{
 		if (isset(self::$extMethods[$name])) {
+			/** @var never[] $args */
 			return (self::$extMethods[$name])($this, ...$args);
 		}
-		return parent::__call($name, $args);
+
+		return $this->callEvent($name, $args);
 	}
 
 
-	public static function extensionMethod(string $name, /*callable*/ $callback): void
+	/** @param callable(static, never, never, never, never, never, never, never, never, never): mixed  $callback */
+	public static function extensionMethod(string $name, callable $callback): void
 	{
-		if (strpos($name, '::') !== false) { // back compatibility
+		if (str_contains($name, '::')) { // back compatibility
 			[, $name] = explode('::', $name);
 		}
+
 		self::$extMethods[$name] = $callback;
 	}
 

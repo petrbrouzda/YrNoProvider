@@ -1,11 +1,9 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
-
-declare(strict_types=1);
 
 namespace Nette\DI\Extensions;
 
@@ -13,6 +11,7 @@ use Nette;
 use Nette\DI;
 use Nette\DI\Definitions;
 use Nette\Utils\Reflection;
+use function sprintf;
 
 
 /**
@@ -20,7 +19,10 @@ use Nette\Utils\Reflection;
  */
 final class InjectExtension extends DI\CompilerExtension
 {
-	public const TAG_INJECT = 'nette.inject';
+	public const TagInject = 'nette.inject';
+
+	/** @deprecated use InjectExtension::TagInject */
+	public const TAG_INJECT = self::TagInject;
 
 
 	public function getConfigSchema(): Nette\Schema\Schema
@@ -29,10 +31,10 @@ final class InjectExtension extends DI\CompilerExtension
 	}
 
 
-	public function beforeCompile()
+	public function beforeCompile(): void
 	{
 		foreach ($this->getContainerBuilder()->getDefinitions() as $def) {
-			if ($def->getTag(self::TAG_INJECT)) {
+			if ($def->getTag(self::TagInject)) {
 				$def = $def instanceof Definitions\FactoryDefinition
 					? $def->getResultDefinition()
 					: $def;
@@ -46,30 +48,37 @@ final class InjectExtension extends DI\CompilerExtension
 
 	private function updateDefinition(Definitions\ServiceDefinition $def): void
 	{
-		$resolvedType = (new DI\Resolver($this->getContainerBuilder()))->resolveEntityType($def->getFactory());
-		$class = is_subclass_of($resolvedType, $def->getType())
+		$resolvedType = (new DI\Resolver($this->getContainerBuilder()))->resolveEntityType($def->getCreator());
+		$class = $resolvedType && $def->getType() && is_subclass_of($resolvedType, $def->getType())
 			? $resolvedType
 			: $def->getType();
+		if (!$class) {
+			return;
+		}
+
 		$setups = $def->getSetup();
 
 		foreach (self::getInjectProperties($class) as $property => $type) {
 			$builder = $this->getContainerBuilder();
-			$inject = new Definitions\Statement('$' . $property, [Definitions\Reference::fromType((string) $type)]);
+			$inject = new Definitions\Statement(['@self', '$' . $property], [Definitions\Reference::fromType((string) $type)]);
 			foreach ($setups as $key => $setup) {
-				if ($setup->getEntity() === $inject->getEntity()) {
+				if ($setup->getEntity() == $inject->getEntity()) { // intentionally ==
 					$inject = $setup;
 					$builder = null;
 					unset($setups[$key]);
 				}
 			}
 
+			if ($builder) {
+				self::checkType($class, $property, $type, $builder);
+			}
 			array_unshift($setups, $inject);
 		}
 
 		foreach (array_reverse(self::getInjectMethods($class)) as $method) {
-			$inject = new Definitions\Statement($method);
+			$inject = new Definitions\Statement(['@self', $method]);
 			foreach ($setups as $key => $setup) {
-				if ($setup->getEntity() === $inject->getEntity()) {
+				if ($setup->getEntity() == $inject->getEntity()) { // intentionally ==
 					$inject = $setup;
 					unset($setups[$key]);
 				}
@@ -83,46 +92,43 @@ final class InjectExtension extends DI\CompilerExtension
 
 
 	/**
-	 * Generates list of inject methods.
+	 * Returns list of inject method names, ordered from parent to child class.
+	 * @return string[]
 	 * @internal
 	 */
 	public static function getInjectMethods(string $class): array
 	{
 		$classes = [];
 		foreach (get_class_methods($class) as $name) {
-			if (substr($name, 0, 6) === 'inject') {
+			if (str_starts_with($name, 'inject')) {
 				$classes[$name] = (new \ReflectionMethod($class, $name))->getDeclaringClass()->name;
 			}
 		}
 
 		$methods = array_keys($classes);
-		uksort($classes, function (string $a, string $b) use ($classes, $methods): int {
-			return $classes[$a] === $classes[$b]
-				? array_search($a, $methods, true) <=> array_search($b, $methods, true)
-				: (is_a($classes[$a], $classes[$b], true) ? 1 : -1);
-		});
+		uksort($classes, fn(string $a, string $b): int => $classes[$a] === $classes[$b]
+			? array_search($a, $methods, strict: true) <=> array_search($b, $methods, strict: true)
+			: (is_a($classes[$a], $classes[$b], allow_string: true) ? 1 : -1));
 		return array_keys($classes);
 	}
 
 
 	/**
-	 * Generates list of properties with annotation @inject.
+	 * Returns list of injectable properties with their types.
+	 * @return array<string, class-string>
 	 * @internal
 	 */
 	public static function getInjectProperties(string $class): array
 	{
 		$res = [];
 		foreach ((new \ReflectionClass($class))->getProperties() as $rp) {
-			$name = $rp->getName();
-			$hasAttr = PHP_VERSION_ID >= 80000 && $rp->getAttributes(DI\Attributes\Inject::class);
+			$hasAttr = $rp->getAttributes(DI\Attributes\Inject::class);
 			if ($hasAttr || DI\Helpers::parseAnnotation($rp, 'inject') !== null) {
-				if (!$rp->isPublic() || $rp->isStatic()) {
-					trigger_error(sprintf('Property %s for injection must be public and non-static.', Reflection::toString($rp)), E_USER_WARNING);
-					continue;
-				}
-
-				if (PHP_VERSION_ID >= 80100 && $rp->isReadOnly()) {
-					throw new Nette\InvalidStateException(sprintf('Property %s for injection must not be readonly.', Reflection::toString($rp)));
+				if (!$rp->isPublic() || $rp->isStatic() || $rp->isReadOnly()) {
+					throw new Nette\InvalidStateException(sprintf(
+						'Property %s for injection must not be static, readonly and must be public.',
+						Reflection::toString($rp),
+					));
 				}
 
 				$type = Nette\Utils\Type::fromReflection($rp);
@@ -141,21 +147,34 @@ final class InjectExtension extends DI\CompilerExtension
 
 
 	/**
-	 * Calls all methods starting with with "inject" using autowiring.
-	 * @param  object  $service
+	 * Calls inject methods and fills inject properties on the given service.
 	 */
-	public static function callInjects(DI\Container $container, $service): void
+	public static function callInjects(DI\Container $container, object $service): void
 	{
-		if (!is_object($service)) {
-			throw new Nette\InvalidArgumentException(sprintf('Service must be object, %s given.', gettype($service)));
-		}
-
-		foreach (self::getInjectMethods(get_class($service)) as $method) {
+		foreach (self::getInjectMethods($service::class) as $method) {
 			$container->callMethod([$service, $method]);
 		}
 
-		foreach (self::getInjectProperties(get_class($service)) as $property => $type) {
+		foreach (self::getInjectProperties($service::class) as $property => $type) {
+			self::checkType($service, $property, $type, $container);
 			$service->$property = $container->getByType($type);
+		}
+	}
+
+
+	private static function checkType(
+		object|string $class,
+		string $name,
+		?string $type,
+		DI\Container|DI\ContainerBuilder $container,
+	): void
+	{
+		if (!$container->getByType($type, throw: false)) {
+			throw new Nette\DI\MissingServiceException(sprintf(
+				'Service of type %s required by %s not found. Did you add it to configuration file?',
+				$type,
+				Reflection::toString(new \ReflectionProperty($class, $name)),
+			));
 		}
 	}
 }

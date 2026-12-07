@@ -1,16 +1,14 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\DI;
 
 use Nette;
-use Nette\DI\Definitions\Definition;
+use function is_int, sprintf;
 
 
 /**
@@ -18,44 +16,47 @@ use Nette\DI\Definitions\Definition;
  */
 class ContainerBuilder
 {
-	use Nette\SmartObject;
-
 	public const
-		THIS_SERVICE = 'self',
-		THIS_CONTAINER = 'container';
+		ThisService = 'self',
+		ThisContainer = 'container';
 
-	/** @var array */
-	public $parameters = [];
+	/** @deprecated use ContainerBuilder::ThisService */
+	public const THIS_SERVICE = self::ThisService;
 
-	/** @var Definition[] */
-	private $definitions = [];
+	/** @deprecated use ContainerBuilder::ThisContainer */
+	public const THIS_CONTAINER = self::ThisContainer;
 
-	/** @var array of alias => service */
-	private $aliases = [];
+	/** @var array<string, mixed> */
+	public array $parameters = [];
 
-	/** @var Autowiring */
-	private $autowiring;
+	/** @var array<string, Definition> */
+	private array $definitions = [];
 
-	/** @var bool */
-	private $needsResolve = true;
+	/** @var array<string, string> lowercase name => service name */
+	private array $lowerNames = [];
 
-	/** @var bool */
-	private $resolving = false;
+	/** @var array<string, string> alias => service name */
+	private array $aliases = [];
+	private Autowiring $autowiring;
+	private bool $needsResolve = true;
+	private bool $resolving = false;
 
-	/** @var array */
-	private $dependencies = [];
+	/** @var list<\ReflectionClass<object>|\ReflectionFunctionAbstract|string> */
+	private array $dependencies = [];
 
 
 	public function __construct()
 	{
 		$this->autowiring = new Autowiring($this);
-		$this->addImportedDefinition(self::THIS_CONTAINER)->setType(Container::class);
+		$this->addImportedDefinition(self::ThisContainer)->setType(Container::class);
 	}
 
 
 	/**
 	 * Adds new service definition.
-	 * @return Definitions\ServiceDefinition
+	 * @template TDef of Definition
+	 * @param  TDef|null  $definition
+	 * @return ($definition is null ? Definitions\ServiceDefinition : TDef)
 	 */
 	public function addDefinition(?string $name, ?Definition $definition = null): Definition
 	{
@@ -69,7 +70,19 @@ class ContainerBuilder
 			$name = '0' . $i; // prevents converting to integer in array key
 
 		} elseif (is_int(key([$name => 1])) || !preg_match('#^\w+(\.\w+)*$#D', $name)) {
-			throw new Nette\InvalidArgumentException(sprintf('Service name must be a alpha-numeric string and not a number, %s given.', gettype($name)));
+			throw new Nette\InvalidArgumentException(sprintf(
+				"Service name must be a alpha-numeric string and not a number, '%s' given.",
+				$name,
+			));
+
+		} elseif (str_contains($name, '__')) {
+			throw new Nette\InvalidArgumentException(sprintf(
+				"Service name '%s' must not contain '__', which is reserved for encoding dots in method names.",
+				$name,
+			));
+
+		} elseif ($name === self::ThisService) {
+			throw new Nette\InvalidArgumentException("Service name 'self' is reserved for references to the current service.");
 
 		} else {
 			$name = $this->aliases[$name] ?? $name;
@@ -77,23 +90,17 @@ class ContainerBuilder
 				throw new Nette\InvalidStateException(sprintf("Service '%s' has already been added.", $name));
 			}
 
-			$lname = strtolower($name);
-			foreach ($this->definitions as $nm => $foo) {
-				if ($lname === strtolower($nm)) {
-					throw new Nette\InvalidStateException(sprintf(
-						"Service '%s' has the same name as '%s' in a case-insensitive manner.",
-						$name,
-						$nm
-					));
-				}
+			if ($similar = $this->lowerNames[strtolower($name)] ?? null) {
+				throw new Nette\InvalidStateException("Service '$name' has the same name as '$similar' in a case-insensitive manner.");
 			}
 		}
 
-		$definition = $definition ?: new Definitions\ServiceDefinition;
+		$definition ??= new Definitions\ServiceDefinition;
 		$definition->setName($name);
 		$definition->setNotifier(function (): void {
 			$this->needsResolve = true;
 		});
+		$this->lowerNames[strtolower($name)] = $name;
 		return $this->definitions[$name] = $definition;
 	}
 
@@ -129,7 +136,7 @@ class ContainerBuilder
 	{
 		$this->needsResolve = true;
 		$name = $this->aliases[$name] ?? $name;
-		unset($this->definitions[$name]);
+		unset($this->definitions[$name], $this->lowerNames[strtolower($name)]);
 	}
 
 
@@ -149,7 +156,7 @@ class ContainerBuilder
 
 	/**
 	 * Gets all service definitions.
-	 * @return Definition[]
+	 * @return array<string, Definition>
 	 */
 	public function getDefinitions(): array
 	{
@@ -170,10 +177,10 @@ class ContainerBuilder
 	public function addAlias(string $alias, string $service): void
 	{
 		if (!$alias) { // builder is not ready for falsy names such as '0'
-			throw new Nette\InvalidArgumentException(sprintf('Alias name must be a non-empty string, %s given.', gettype($alias)));
+			throw new Nette\InvalidArgumentException(sprintf("Alias name must be a non-empty string, '%s' given.", $alias));
 
 		} elseif (!$service) { // builder is not ready for falsy names such as '0'
-			throw new Nette\InvalidArgumentException(sprintf('Service name must be a non-empty string, %s given.', gettype($service)));
+			throw new Nette\InvalidArgumentException(sprintf("Service name must be a non-empty string, '%s' given.", $service));
 
 		} elseif (isset($this->aliases[$alias])) {
 			throw new Nette\InvalidStateException(sprintf("Alias '%s' has already been added.", $alias));
@@ -186,9 +193,6 @@ class ContainerBuilder
 	}
 
 
-	/**
-	 * Removes the specified alias.
-	 */
 	public function removeAlias(string $alias): void
 	{
 		unset($this->aliases[$alias]);
@@ -197,6 +201,7 @@ class ContainerBuilder
 
 	/**
 	 * Gets all service aliases.
+	 * @return array<string, string>
 	 */
 	public function getAliases(): array
 	{
@@ -205,10 +210,10 @@ class ContainerBuilder
 
 
 	/**
-	 * @param  string[]  $types
-	 * @return static
+	 * Excludes classes from autowiring.
+	 * @param  class-string[]  $types
 	 */
-	public function addExcludedClasses(array $types)
+	public function addExcludedClasses(array $types): static
 	{
 		$this->needsResolve = true;
 		$this->autowiring->addExcludedClasses($types);
@@ -218,8 +223,10 @@ class ContainerBuilder
 
 	/**
 	 * Resolves autowired service name by type.
-	 * @param  bool  $throw exception if service doesn't exist?
+	 * @param  class-string  $type
+	 * @return ($throw is true ? string : ?string)
 	 * @throws MissingServiceException
+	 * @throws NotAllowedDuringResolvingException
 	 */
 	public function getByType(string $type, bool $throw = false): ?string
 	{
@@ -230,17 +237,20 @@ class ContainerBuilder
 
 	/**
 	 * Gets autowired service definition of the specified type.
+	 * @param  class-string  $type
 	 * @throws MissingServiceException
 	 */
 	public function getDefinitionByType(string $type): Definition
 	{
-		return $this->getDefinition($this->getByType($type, true));
+		return $this->getDefinition($this->getByType($type, throw: true));
 	}
 
 
 	/**
 	 * Gets the autowired service names and definitions of the specified type.
-	 * @return Definition[]  service name is key
+	 * @param  class-string  $type
+	 * @return array<string, Definition>
+	 * @throws NotAllowedDuringResolvingException
 	 * @internal
 	 */
 	public function findAutowired(string $type): array
@@ -252,14 +262,16 @@ class ContainerBuilder
 
 	/**
 	 * Gets the service names and definitions of the specified type.
-	 * @return Definition[]  service name is key
+	 * @param  class-string  $type
+	 * @return array<string, Definition>
+	 * @throws NotAllowedDuringResolvingException
 	 */
 	public function findByType(string $type): array
 	{
 		$this->needResolved();
 		$found = [];
 		foreach ($this->definitions as $name => $def) {
-			if (is_a($def->getType(), $type, true)) {
+			if ($def->getType() !== null && is_a($def->getType(), $type, allow_string: true)) {
 				$found[$name] = $def;
 			}
 		}
@@ -270,7 +282,7 @@ class ContainerBuilder
 
 	/**
 	 * Gets the service names and tag values.
-	 * @return array of [service name => tag attributes]
+	 * @return array<string, mixed>  service name => tag value
 	 */
 	public function findByTag(string $tag): array
 	{
@@ -289,7 +301,7 @@ class ContainerBuilder
 
 
 	/**
-	 * Checks services, resolves types and rebuilts autowiring classlist.
+	 * Resolves service types and rebuilds the autowiring class list.
 	 */
 	public function resolve(): void
 	{
@@ -320,6 +332,9 @@ class ContainerBuilder
 	}
 
 
+	/**
+	 * Completes all service definitions by resolving and wiring arguments.
+	 */
 	public function complete(): void
 	{
 		$this->resolve();
@@ -336,11 +351,10 @@ class ContainerBuilder
 
 	/**
 	 * Adds item to the list of dependencies.
-	 * @param  \ReflectionClass|\ReflectionFunctionAbstract|string  $dep
-	 * @return static
+	 * @param  \ReflectionClass<object>|\ReflectionFunctionAbstract|string  $dep
 	 * @internal
 	 */
-	public function addDependency($dep)
+	public function addDependency(\ReflectionClass|\ReflectionFunctionAbstract|string $dep): static
 	{
 		$this->dependencies[] = $dep;
 		return $this;
@@ -349,6 +363,7 @@ class ContainerBuilder
 
 	/**
 	 * Returns the list of dependencies.
+	 * @return list<\ReflectionClass<object>|\ReflectionFunctionAbstract|string>
 	 */
 	public function getDependencies(): array
 	{
@@ -356,18 +371,21 @@ class ContainerBuilder
 	}
 
 
-	/** @internal */
+	/**
+	 * @return array{tags?: array<string, array<string, mixed>>, aliases: array<string, string>, wiring: array<class-string, array<int, list<string>>>}
+	 * @internal
+	 */
 	public function exportMeta(): array
 	{
 		$defs = $this->definitions;
 		ksort($defs);
 		foreach ($defs as $name => $def) {
-			if ($def instanceof Definitions\ImportedDefinition) {
-				$meta['types'][$name] = $def->getType();
-			}
-
 			foreach ($def->getTags() as $tag => $value) {
 				$meta['tags'][$tag][$name] = $value;
+			}
+
+			if ($name !== lcfirst($name)) { // ucfirst() in getMethodName() is not reversible for such a name
+				$meta['names'][lcfirst($name)] = $name;
 			}
 		}
 
@@ -396,33 +414,33 @@ class ContainerBuilder
 	}
 
 
-	public static function literal(string $code, ?array $args = null): Nette\PhpGenerator\PhpLiteral
+	/**
+	 * Creates a PHP literal value, optionally formatted with arguments.
+	 * @param  array<mixed>|null  $args
+	 */
+	public static function literal(string $code, ?array $args = null): Nette\PhpGenerator\Literal
 	{
-		return new Nette\PhpGenerator\PhpLiteral(
-			$args === null ? $code : (new Nette\PhpGenerator\Dumper)->format($code, ...$args)
+		return new Nette\PhpGenerator\Literal(
+			$args === null ? $code : (new Nette\PhpGenerator\Dumper)->format($code, ...$args),
 		);
 	}
 
 
-	/** @deprecated */
+	/**
+	 * @param  array<mixed>  $args
+	 * @deprecated
+	 */
 	public function formatPhp(string $statement, array $args): string
 	{
 		array_walk_recursive($args, function (&$val): void {
-			if ($val instanceof Statement) {
+			if ($val instanceof Nette\DI\Definitions\Statement) {
 				$val = (new Resolver($this))->completeStatement($val);
 
 			} elseif ($val instanceof Definition) {
+				assert($val->getName() !== null);
 				$val = new Definitions\Reference($val->getName());
 			}
 		});
 		return (new PhpGenerator($this))->formatPhp($statement, $args);
-	}
-
-
-	/** @deprecated use resolve() */
-	public function prepareClassList(): void
-	{
-		trigger_error(__METHOD__ . '() is deprecated, use resolve()', E_USER_DEPRECATED);
-		$this->resolve();
 	}
 }

@@ -1,11 +1,9 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
-
-declare(strict_types=1);
 
 namespace Nette\DI\Extensions;
 
@@ -13,6 +11,7 @@ use Nette;
 use Nette\Loaders\RobotLoader;
 use Nette\Schema\Expect;
 use Nette\Utils\Arrays;
+use function count, in_array, is_string, sprintf;
 
 
 /**
@@ -20,16 +19,16 @@ use Nette\Utils\Arrays;
  */
 final class SearchExtension extends Nette\DI\CompilerExtension
 {
-	/** @var array */
-	private $classes = [];
+	/** @var array<string, object{in: string, files: list<string>, classes: list<string>, extends: list<string>, implements: list<string>, exclude: object{files: list<string>, classes: list<string>, extends: list<string>, implements: list<string>}, tags: array<string, mixed>}> */
+	protected $config = [];
 
-	/** @var string */
-	private $tempDir;
+	/** @var array<string, array<string, mixed>> */
+	private array $classes = [];
 
 
-	public function __construct(string $tempDir)
-	{
-		$this->tempDir = $tempDir;
+	public function __construct(
+		private readonly string $tempDir,
+	) {
 	}
 
 
@@ -43,21 +42,20 @@ final class SearchExtension extends Nette\DI\CompilerExtension
 				'extends' => Expect::anyOf(Expect::listOf('string'), Expect::string()->castTo('array'))->default([]),
 				'implements' => Expect::anyOf(Expect::listOf('string'), Expect::string()->castTo('array'))->default([]),
 				'exclude' => Expect::structure([
+					'files' => Expect::anyOf(Expect::listOf('string'), Expect::string()->castTo('array'))->default([]),
 					'classes' => Expect::anyOf(Expect::listOf('string'), Expect::string()->castTo('array'))->default([]),
 					'extends' => Expect::anyOf(Expect::listOf('string'), Expect::string()->castTo('array'))->default([]),
 					'implements' => Expect::anyOf(Expect::listOf('string'), Expect::string()->castTo('array'))->default([]),
 				]),
 				'tags' => Expect::array(),
-			])
-		)->before(function ($val) {
-			return is_string($val['in'] ?? null)
-				? ['default' => $val]
-				: $val;
-		});
+			]),
+		)->before(fn($val) => is_string($val['in'] ?? null)
+			? ['default' => $val]
+			: $val);
 	}
 
 
-	public function loadConfiguration()
+	public function loadConfiguration(): void
 	{
 		foreach (array_filter($this->config) as $name => $batch) {
 			if (!is_dir($batch->in)) {
@@ -65,54 +63,58 @@ final class SearchExtension extends Nette\DI\CompilerExtension
 					"Option '%s\u{a0}›\u{a0}%s\u{a0}›\u{a0}in' must be valid directory name, '%s' given.",
 					$this->name,
 					$name,
-					$batch->in
+					$batch->in,
 				));
 			}
 
 			foreach ($this->findClasses($batch) as $class) {
-				$this->classes[$class] = array_merge($this->classes[$class] ?? [], $batch->tags);
+				$this->classes[$class] = [...$this->classes[$class] ?? [], ...$batch->tags];
 			}
 		}
 	}
 
 
+	/**
+	 * Finds classes matching the given search configuration batch.
+	 * @return string[]
+	 */
 	public function findClasses(\stdClass $config): array
 	{
+		$exclude = $config->exclude;
 		$robot = new RobotLoader;
 		$robot->setTempDirectory($this->tempDir);
 		$robot->addDirectory($config->in);
 		$robot->acceptFiles = $config->files ?: ['*.php'];
+		$robot->ignoreDirs = array_values([...$robot->ignoreDirs, ...$exclude->files]);
 		$robot->reportParseErrors(false);
 		$robot->refresh();
 		$classes = array_unique(array_keys($robot->getIndexedClasses()));
 
-		$exclude = $config->exclude;
 		$acceptRE = self::buildNameRegexp($config->classes);
 		$rejectRE = self::buildNameRegexp($exclude->classes);
-		$acceptParent = array_merge($config->extends, $config->implements);
-		$rejectParent = array_merge($exclude->extends, $exclude->implements);
+		$acceptParent = [...$config->extends, ...$config->implements];
+		$rejectParent = [...$exclude->extends, ...$exclude->implements];
 
 		$found = [];
 		foreach ($classes as $class) {
 			if (!class_exists($class) && !interface_exists($class) && !trait_exists($class)) {
 				throw new Nette\InvalidStateException(sprintf(
 					'Class %s was found, but it cannot be loaded by autoloading.',
-					$class
+					$class,
 				));
 			}
 
 			$rc = new \ReflectionClass($class);
 			if (
 				($rc->isInstantiable()
-					||
-					($rc->isInterface()
-					&& count($methods = $rc->getMethods()) === 1
-					&& $methods[0]->name === 'create')
+					|| ($rc->isInterface()
+						&& count($methods = $rc->getMethods()) === 1
+						&& in_array($methods[0]->name, ['get', 'create'], true))
 				)
 				&& (!$acceptRE || preg_match($acceptRE, $rc->name))
 				&& (!$rejectRE || !preg_match($rejectRE, $rc->name))
-				&& (!$acceptParent || Arrays::some($acceptParent, function ($nm) use ($rc) { return $rc->isSubclassOf($nm); }))
-				&& (!$rejectParent || Arrays::every($rejectParent, function ($nm) use ($rc) { return !$rc->isSubclassOf($nm); }))
+				&& (!$acceptParent || Arrays::some($acceptParent, fn($nm) => $rc->isSubclassOf($nm)))
+				&& (!$rejectParent || Arrays::every($rejectParent, fn($nm) => !$rc->isSubclassOf($nm)))
 			) {
 				$found[] = $rc->name;
 			}
@@ -122,7 +124,7 @@ final class SearchExtension extends Nette\DI\CompilerExtension
 	}
 
 
-	public function beforeCompile()
+	public function beforeCompile(): void
 	{
 		$builder = $this->getContainerBuilder();
 
@@ -133,22 +135,27 @@ final class SearchExtension extends Nette\DI\CompilerExtension
 		}
 
 		foreach ($this->classes as $class => $tags) {
-			$def = class_exists($class)
-				? $builder->addDefinition(null)->setType($class)
-				: $builder->addFactoryDefinition(null)->setImplement($class);
-			$def->setTags(Arrays::normalize($tags, true));
+			if (class_exists($class)) {
+				$def = $builder->addDefinition(null)->setType($class);
+			} elseif (method_exists($class, 'create')) {
+				$def = $builder->addFactoryDefinition(null)->setImplement($class);
+			} else {
+				$def = $builder->addAccessorDefinition(null)->setImplement($class);
+			}
+			$def->setTags(Arrays::normalize($tags, filling: true));
 		}
 	}
 
 
+	/** @param  string[]  $masks */
 	private static function buildNameRegexp(array $masks): ?string
 	{
 		$res = [];
-		foreach ((array) $masks as $mask) {
-			$mask = (strpos($mask, '\\') === false ? '**\\' : '') . $mask;
+		foreach ($masks as $mask) {
+			$mask = (str_contains($mask, '\\') ? '' : '**\\') . $mask;
 			$mask = preg_quote($mask, '#');
-			$mask = str_replace('\*\*\\\\', '(.*\\\\)?', $mask);
-			$mask = str_replace('\\\\\*\*', '(\\\\.*)?', $mask);
+			$mask = str_replace('\*\*\\\\', '(.*\\\)?', $mask);
+			$mask = str_replace('\\\\\*\*', '(\\\.*)?', $mask);
 			$mask = str_replace('\*', '\w*', $mask);
 			$res[] = $mask;
 		}

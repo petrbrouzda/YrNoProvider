@@ -1,11 +1,9 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
-
-declare(strict_types=1);
 
 namespace Nette\Bridges\DITracy;
 
@@ -19,23 +17,16 @@ use Tracy;
  */
 class ContainerPanel implements Tracy\IBarPanel
 {
-	use Nette\SmartObject;
-
-	/** @var float|null */
-	public static $compilationTime;
-
-	/** @var Nette\DI\Container */
-	private $container;
-
-	/** @var float|null */
-	private $elapsedTime;
+	public static ?float $compilationTime = null;
+	private readonly Nette\DI\Container $container;
+	private readonly ?float $elapsedTime;
 
 
 	public function __construct(Container $container)
 	{
 		$this->container = $container;
 		$this->elapsedTime = self::$compilationTime
-			? microtime(true) - self::$compilationTime
+			? microtime(as_float: true) - self::$compilationTime
 			: null;
 	}
 
@@ -47,7 +38,7 @@ class ContainerPanel implements Tracy\IBarPanel
 	{
 		return Nette\Utils\Helpers::capture(function () {
 			$elapsedTime = $this->elapsedTime;
-			require __DIR__ . '/templates/ContainerPanel.tab.phtml';
+			require __DIR__ . '/dist/tab.phtml';
 		});
 	}
 
@@ -58,36 +49,18 @@ class ContainerPanel implements Tracy\IBarPanel
 	public function getPanel(): string
 	{
 		$rc = new \ReflectionClass($this->container);
-		$tags = [];
-		$types = [];
-		foreach ($rc->getMethods() as $method) {
-			if (preg_match('#^createService(.+)#', $method->name, $m) && $method->getReturnType()) {
-				$types[lcfirst(str_replace('__', '.', $m[1]))] = $method->getReturnType()->getName();
-			}
-		}
 
-		$types = $this->getContainerProperty('types') + $types;
-		ksort($types, SORT_NATURAL);
-		foreach ($this->getContainerProperty('tags') as $tag => $tmp) {
-			foreach ($tmp as $service => $val) {
-				$tags[$service][$tag] = $val;
-			}
-		}
+		$services = $this->container->getServiceDescriptors();
+		ksort($services, SORT_NATURAL);
 
-		return Nette\Utils\Helpers::capture(function () use ($tags, $types, $rc) {
+		return Nette\Utils\Helpers::capture(function () use ($rc, $services) {
 			$container = $this->container;
 			$file = $rc->getFileName();
-			$instances = $this->getContainerProperty('instances');
-			$wiring = $this->getContainerProperty('wiring');
-			require __DIR__ . '/templates/ContainerPanel.panel.phtml';
+			$parameters = $rc->getMethod('getStaticParameters')->getDeclaringClass()->getName() === Container::class
+				? null
+				: $container->getParameters();
+			$keysToHide = Tracy\Debugger::getBlueScreen()->keysToHide;
+			require __DIR__ . '/dist/panel.phtml';
 		});
-	}
-
-
-	private function getContainerProperty(string $name)
-	{
-		$prop = (new \ReflectionClass(Nette\DI\Container::class))->getProperty($name);
-		$prop->setAccessible(true);
-		return $prop->getValue($this->container);
 	}
 }

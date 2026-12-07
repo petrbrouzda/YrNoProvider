@@ -1,37 +1,42 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\Bridges\ApplicationDI;
 
 use Latte;
 use Nette;
 use Nette\Bridges\ApplicationLatte;
+use Nette\DI\Definitions\Statement;
 use Nette\Schema\Expect;
 use Tracy;
+use function is_string;
 
 
 /**
  * Latte extension for Nette DI.
+ *
+ * @property object{
+ *     debugger: bool|'all'|null,
+ *     extensions: array<string|Nette\DI\Definitions\Statement>,
+ *     templateClass: string|null,
+ *     strictTypes: bool,
+ *     strictParsing: bool,
+ *     scopedLoopVariables: bool,
+ *     dedent: bool,
+ *     phpLinter: string|null,
+ *     locale: string|null,
+ * } $config
  */
 final class LatteExtension extends Nette\DI\CompilerExtension
 {
-	/** @var bool */
-	private $debugMode;
-
-	/** @var string */
-	private $tempDir;
-
-
-	public function __construct(string $tempDir, bool $debugMode = false)
-	{
-		$this->tempDir = $tempDir;
-		$this->debugMode = $debugMode;
+	public function __construct(
+		private readonly string $tempDir,
+		private readonly bool $debugMode = false,
+	) {
 	}
 
 
@@ -39,15 +44,19 @@ final class LatteExtension extends Nette\DI\CompilerExtension
 	{
 		return Expect::structure([
 			'debugger' => Expect::anyOf(true, false, 'all'),
-			'xhtml' => Expect::bool(false)->deprecated(),
-			'macros' => Expect::arrayOf('string'),
+			'extensions' => Expect::arrayOf('string|Nette\DI\Definitions\Statement'),
 			'templateClass' => Expect::string(),
 			'strictTypes' => Expect::bool(false),
+			'strictParsing' => Expect::bool(false),
+			'scopedLoopVariables' => Expect::bool(false),
+			'dedent' => Expect::bool(false),
+			'phpLinter' => Expect::string(),
+			'locale' => Expect::string(),
 		]);
 	}
 
 
-	public function loadConfiguration()
+	public function loadConfiguration(): void
 	{
 		if (!class_exists(Latte\Engine::class)) {
 			return;
@@ -56,26 +65,37 @@ final class LatteExtension extends Nette\DI\CompilerExtension
 		$config = $this->config;
 		$builder = $this->getContainerBuilder();
 
-		$latteFactory = $builder->addFactoryDefinition($this->prefix('latteFactory'))
+		$builder->addFactoryDefinition($this->prefix('latteFactory'))
 			->setImplement(ApplicationLatte\LatteFactory::class)
 			->getResultDefinition()
-				->setFactory(Latte\Engine::class)
-				->addSetup('setTempDirectory', [$this->tempDir])
+				->setCreator(Latte\Engine::class)
+				->addSetup('setCacheDirectory', [$this->tempDir])
 				->addSetup('setAutoRefresh', [$this->debugMode])
-				->addSetup('setContentType', [$config->xhtml ? Latte\Compiler::CONTENT_XHTML : Latte\Compiler::CONTENT_HTML])
-				->addSetup('Nette\Utils\Html::$xhtml = ?', [$config->xhtml]);
+				->addSetup('setFeature', [Latte\Feature::StrictTypes, $config->strictTypes])
+				->addSetup('setFeature', [Latte\Feature::StrictParsing, $config->strictParsing])
+				->addSetup('setFeature', [Latte\Feature::ScopedLoopVariables, $config->scopedLoopVariables])
+				->addSetup('setFeature', [Latte\Feature::Dedent, $config->dedent])
+				->addSetup('enablePhpLinter', [$config->phpLinter])
+				->addSetup('setLocale', [$config->locale])
+				->addSetup('addExtension', [new Statement(ApplicationLatte\UIExtension::class, [$builder::literal('$control')])]);
 
-		if ($config->strictTypes) {
-			$latteFactory->addSetup('setStrictTypes', [true]);
+		if ($builder->getByType(Nette\Caching\Storage::class)) {
+			$this->addExtension(new Statement(Nette\Bridges\CacheLatte\CacheExtension::class));
+		}
+		if (class_exists(Nette\Bridges\FormsLatte\FormsExtension::class)) {
+			$this->addExtension(new Statement(Nette\Bridges\FormsLatte\FormsExtension::class));
+		}
+
+		foreach ($config->extensions as $extension) {
+			if ($extension === Latte\Essential\TranslatorExtension::class) {
+				$extension = new Statement($extension, ['@' . Nette\Localization\Translator::class]);
+			}
+			$this->addExtension($extension);
 		}
 
 		$builder->addDefinition($this->prefix('templateFactory'))
-			->setFactory(ApplicationLatte\TemplateFactory::class)
+			->setCreator(ApplicationLatte\TemplateFactory::class)
 			->setArguments(['templateClass' => $config->templateClass]);
-
-		foreach ($config->macros as $macro) {
-			$this->addMacro($macro);
-		}
 
 		if ($this->name === 'latte') {
 			$builder->addAlias('nette.latteFactory', $this->prefix('latteFactory'));
@@ -84,7 +104,7 @@ final class LatteExtension extends Nette\DI\CompilerExtension
 	}
 
 
-	public function beforeCompile()
+	public function beforeCompile(): void
 	{
 		$builder = $this->getContainerBuilder();
 
@@ -102,44 +122,32 @@ final class LatteExtension extends Nette\DI\CompilerExtension
 	public static function initLattePanel(
 		Nette\Application\UI\TemplateFactory $factory,
 		Tracy\Bar $bar,
-		bool $all = false
-	) {
+		bool $all = false,
+	): void
+	{
 		if (!$factory instanceof ApplicationLatte\TemplateFactory) {
 			return;
 		}
 
-		$factory->onCreate[] = function (ApplicationLatte\Template $template) use ($bar, $all) {
+		$factory->onCreate[] = function (ApplicationLatte\Template $template) use ($all) {
 			$control = $template->getLatte()->getProviders()['uiControl'] ?? null;
 			if ($all || $control instanceof Nette\Application\UI\Presenter) {
-				$bar->addPanel(new Latte\Bridges\Tracy\LattePanel(
-					$template->getLatte(),
-					$all && $control ? (new \ReflectionObject($control))->getShortName() : ''
-				));
+				$name = $all && $control ? (new \ReflectionObject($control))->getShortName() : '';
+				$template->getLatte()->addExtension(new Latte\Bridges\Tracy\TracyExtension($name));
 			}
 		};
 	}
 
 
-	public function addMacro(string $macro): void
+	public function addExtension(Statement|string $extension): void
 	{
+		$extension = is_string($extension)
+			? new Statement($extension)
+			: $extension;
+
 		$builder = $this->getContainerBuilder();
-		$definition = $builder->getDefinition($this->prefix('latteFactory'))->getResultDefinition();
-
-		if (($macro[0] ?? null) === '@') {
-			if (strpos($macro, '::') === false) {
-				$method = 'install';
-			} else {
-				[$macro, $method] = explode('::', $macro);
-			}
-
-			$definition->addSetup('?->onCompile[] = function ($engine) { ?->' . $method . '($engine->getCompiler()); }', ['@self', $macro]);
-
-		} else {
-			if (strpos($macro, '::') === false && class_exists($macro)) {
-				$macro .= '::install';
-			}
-
-			$definition->addSetup('?->onCompile[] = function ($engine) { ' . $macro . '($engine->getCompiler()); }', ['@self']);
-		}
+		$builder->getDefinition($this->prefix('latteFactory'))
+			->getResultDefinition()
+			->addSetup('addExtension', [$extension]);
 	}
 }

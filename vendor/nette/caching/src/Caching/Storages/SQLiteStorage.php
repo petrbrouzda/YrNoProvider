@@ -1,16 +1,15 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\Caching\Storages;
 
 use Nette;
 use Nette\Caching\Cache;
+use function count;
 
 
 /**
@@ -18,10 +17,13 @@ use Nette\Caching\Cache;
  */
 class SQLiteStorage implements Nette\Caching\Storage, Nette\Caching\BulkReader
 {
-	use Nette\SmartObject;
+	/** keys per query, SQLite before 3.32 allows at most 999 query parameters */
+	private const BulkChunkSize = 500;
 
-	/** @var \PDO */
-	private $pdo;
+	/** Probability (0-1) that the garbage collector runs on each instantiation. */
+	public static float $gcProbability = 0.001;
+
+	private readonly \PDO $pdo;
 
 
 	public function __construct(string $path)
@@ -31,7 +33,6 @@ class SQLiteStorage implements Nette\Caching\Storage, Nette\Caching\BulkReader
 		}
 
 		$this->pdo = new \PDO('sqlite:' . $path);
-		$this->pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
 		$this->pdo->exec('
 			PRAGMA foreign_keys = ON;
 			CREATE TABLE IF NOT EXISTS cache (
@@ -49,40 +50,50 @@ class SQLiteStorage implements Nette\Caching\Storage, Nette\Caching\BulkReader
 			CREATE INDEX IF NOT EXISTS tags_tag ON tags(tag);
 			PRAGMA synchronous = OFF;
 		');
+
+		if (mt_rand() / mt_getrandmax() < static::$gcProbability) {
+			$this->clean([]);
+		}
 	}
 
 
-	public function read(string $key)
+	public function read(string $key): mixed
 	{
 		$stmt = $this->pdo->prepare('SELECT data, slide FROM cache WHERE key=? AND (expire IS NULL OR expire >= ?)');
 		$stmt->execute([$key, time()]);
 		if (!$row = $stmt->fetch(\PDO::FETCH_ASSOC)) {
-			return;
+			return null;
 		}
 
 		if ($row['slide'] !== null) {
 			$this->pdo->prepare('UPDATE cache SET expire = ? + slide WHERE key=?')->execute([time(), $key]);
 		}
+
 		return unserialize($row['data']);
 	}
 
 
 	public function bulkRead(array $keys): array
 	{
-		$stmt = $this->pdo->prepare('SELECT key, data, slide FROM cache WHERE key IN (?' . str_repeat(',?', count($keys) - 1) . ') AND (expire IS NULL OR expire >= ?)');
-		$stmt->execute(array_merge($keys, [time()]));
 		$result = [];
-		$updateSlide = [];
-		foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
-			if ($row['slide'] !== null) {
-				$updateSlide[] = $row['key'];
+		foreach (array_chunk($keys, self::BulkChunkSize) as $chunk) {
+			$stmt = $this->pdo->prepare('SELECT key, data, slide FROM cache WHERE key IN (?' . str_repeat(',?', count($chunk) - 1) . ') AND (expire IS NULL OR expire >= ?)');
+			$stmt->execute([...$chunk, time()]);
+			$updateSlide = [];
+			foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+				if ($row['slide'] !== null) {
+					$updateSlide[] = $row['key'];
+				}
+
+				$result[$row['key']] = unserialize($row['data']);
 			}
-			$result[$row['key']] = unserialize($row['data']);
+
+			if (!empty($updateSlide)) {
+				$stmt = $this->pdo->prepare('UPDATE cache SET expire = ? + slide WHERE key IN(?' . str_repeat(',?', count($updateSlide) - 1) . ')');
+				$stmt->execute([time(), ...$updateSlide]);
+			}
 		}
-		if (!empty($updateSlide)) {
-			$stmt = $this->pdo->prepare('UPDATE cache SET expire = ? + slide WHERE key IN(?' . str_repeat(',?', count($updateSlide) - 1) . ')');
-			$stmt->execute(array_merge([time()], $updateSlide));
-		}
+
 		return $result;
 	}
 
@@ -92,28 +103,42 @@ class SQLiteStorage implements Nette\Caching\Storage, Nette\Caching\BulkReader
 	}
 
 
-	public function write(string $key, $data, array $dependencies): void
+	public function write(string $key, mixed $data, array $dependencies): void
 	{
-		$expire = isset($dependencies[Cache::EXPIRATION])
-			? $dependencies[Cache::EXPIRATION] + time()
+		$expire = isset($dependencies[Cache::Expire])
+			? $dependencies[Cache::Expire] + time()
 			: null;
-		$slide = isset($dependencies[Cache::SLIDING])
-			? $dependencies[Cache::EXPIRATION]
+		$slide = $expire !== null && !empty($dependencies[Cache::Sliding])
+			? $dependencies[Cache::Expire]
 			: null;
 
 		$this->pdo->exec('BEGIN TRANSACTION');
-		$this->pdo->prepare('REPLACE INTO cache (key, data, expire, slide) VALUES (?, ?, ?, ?)')
-			->execute([$key, serialize($data), $expire, $slide]);
+		try {
+			$this->pdo->prepare('REPLACE INTO cache (key, data, expire, slide) VALUES (?, ?, ?, ?)')
+				->execute([$key, serialize($data), $expire, $slide]);
 
-		if (!empty($dependencies[Cache::TAGS])) {
-			foreach ($dependencies[Cache::TAGS] as $tag) {
-				$arr[] = $key;
-				$arr[] = $tag;
+			if (!empty($dependencies[Cache::Tags])) {
+				$arr = [];
+				foreach ($dependencies[Cache::Tags] as $tag) {
+					$arr[] = $key;
+					$arr[] = $tag;
+				}
+
+				$this->pdo->prepare('INSERT INTO tags (key, tag) SELECT ?, ?' . str_repeat('UNION SELECT ?, ?', intdiv(count($arr), 2) - 1))
+					->execute($arr);
 			}
-			$this->pdo->prepare('INSERT INTO tags (key, tag) SELECT ?, ?' . str_repeat('UNION SELECT ?, ?', count($arr) / 2 - 1))
-				->execute($arr);
+
+			$this->pdo->exec('COMMIT');
+
+		} catch (\Throwable $e) {
+			try {
+				$this->pdo->exec('ROLLBACK');
+			} catch (\Throwable) {
+				// the transaction may have been rolled back automatically
+			}
+
+			throw $e;
 		}
-		$this->pdo->exec('COMMIT');
 	}
 
 
@@ -126,17 +151,17 @@ class SQLiteStorage implements Nette\Caching\Storage, Nette\Caching\BulkReader
 
 	public function clean(array $conditions): void
 	{
-		if (!empty($conditions[Cache::ALL])) {
+		if (!empty($conditions[Cache::All])) {
 			$this->pdo->prepare('DELETE FROM cache')->execute();
 
 		} else {
 			$sql = 'DELETE FROM cache WHERE expire < ?';
 			$args = [time()];
 
-			if (!empty($conditions[Cache::TAGS])) {
-				$tags = $conditions[Cache::TAGS];
+			if (!empty($conditions[Cache::Tags])) {
+				$tags = $conditions[Cache::Tags];
 				$sql .= ' OR key IN (SELECT key FROM tags WHERE tag IN (?' . str_repeat(',?', count($tags) - 1) . '))';
-				$args = array_merge($args, $tags);
+				$args = [...$args, ...$tags];
 			}
 
 			$this->pdo->prepare($sql)->execute($args);

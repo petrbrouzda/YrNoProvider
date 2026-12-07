@@ -1,62 +1,88 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\Neon;
 
 
 /**
- * Simple parser & generator for Nette Object Notation.
- * @see https://ne-on.org
+ * Facade for parsing, editing and encoding the NEON format.
+ * @see https://neon.nette.org
  */
 final class Neon
 {
-	public const BLOCK = Encoder::BLOCK;
+	/** The value of an entity that represents a chain; its attributes are the links. */
+	public const Chain = '!!chain';
 
-	public const CHAIN = '!!chain';
+	#[\Deprecated('use Neon::Chain')]
+	public const CHAIN = self::Chain;
+
+	#[\Deprecated('use Neon::encode(..., blockMode: true)')]
+	public const BLOCK = true;
 
 
 	/**
-	 * Returns value converted to NEON.
+	 * Writes a PHP value as NEON, inline or as blocks. A closure $blockMode(value, keys on the way) is asked for every
+	 * array and writes it as a block if true.
+	 * @param  bool|\Closure(mixed, list<string>): bool  $blockMode
+	 * @throws Exception  for a value that cannot be written as NEON
 	 */
-	public static function encode($value, bool $blockMode = false, string $indentation = "\t"): string
+	public static function encode(mixed $value, bool|\Closure $blockMode = false, string $indentation = "\t"): string
 	{
-		$encoder = new Encoder;
-		$encoder->blockMode = $blockMode;
-		$encoder->indentation = $indentation;
-		return $encoder->encode($value);
+		return new Encoder($blockMode, $indentation)->encode($value);
 	}
 
 
 	/**
-	 * Converts given NEON to PHP value.
-	 * @return mixed
+	 * Parses NEON and returns the corresponding PHP value.
+	 * @throws Exception  for input that is not NEON
 	 */
-	public static function decode(string $input)
+	public static function decode(string $input): mixed
 	{
-		$decoder = new Decoder;
-		return $decoder->decode($input);
+		return new Evaluator()->evaluate(self::parse($input)->value);
 	}
 
 
 	/**
-	 * Converts given NEON file to PHP value.
-	 * @return mixed
+	 * Parses a NEON file and returns the corresponding PHP value.
+	 * @throws Exception  for a file that cannot be read or is not NEON
 	 */
-	public static function decodeFile(string $file)
+	public static function decodeFile(string $file): mixed
 	{
-		if (!is_file($file)) {
-			throw new Exception("File '$file' does not exist.");
+		return self::decode(self::readFile($file));
+	}
+
+
+	/**
+	 * Parses NEON into the lossless syntax tree.
+	 * @throws Exception  for input that is not NEON
+	 */
+	public static function parse(string $input): Nodes\DocumentNode
+	{
+		return new Parser()->parse($input);
+	}
+
+
+	/**
+	 * Parses a NEON file into the lossless syntax tree.
+	 * @throws Exception  for a file that cannot be read or is not NEON
+	 */
+	public static function parseFile(string $file): Nodes\DocumentNode
+	{
+		return self::parse(self::readFile($file));
+	}
+
+
+	private static function readFile(string $file): string
+	{
+		$input = @file_get_contents($file); // @ is escalated to exception
+		if ($input === false) {
+			$error = preg_replace('#^\w+\(.*?\): #', '', error_get_last()['message'] ?? '');
+			throw new Exception("Unable to read file '$file'. $error");
 		}
-		$input = file_get_contents($file);
-		if (substr($input, 0, 3) === "\u{FEFF}") { // BOM
-			$input = substr($input, 3);
-		}
-		return self::decode($input);
+		return $input;
 	}
 }

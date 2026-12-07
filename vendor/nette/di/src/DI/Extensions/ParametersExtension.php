@@ -1,78 +1,102 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\DI\Extensions;
 
 use Nette;
-use Nette\DI\DynamicParameter;
+use Nette\DI\{DynamicParameter, Helpers};
 
 
 /**
- * Parameters.
+ * Processes container parameters and injects them into the generated container.
  */
 final class ParametersExtension extends Nette\DI\CompilerExtension
 {
 	/** @var string[] */
-	public $dynamicParams = [];
+	public array $dynamicParams = [];
 
-	/** @var string[][] */
-	public $dynamicValidators = [];
+	/** @var list<array{DynamicParameter, string, list<int|string>}> */
+	public array $dynamicValidators = [];
 
-	/** @var array */
-	private $compilerConfig;
+	/** @var array<string, mixed> */
+	protected $config = [];
 
 
-	public function __construct(array &$compilerConfig)
-	{
-		$this->compilerConfig = &$compilerConfig;
+	public function __construct(
+		/** @var array<string, array<mixed[]>> */
+		private array &$compilerConfig,
+	) {
 	}
 
 
-	public function loadConfiguration()
+	public function loadConfiguration(): void
 	{
 		$builder = $this->getContainerBuilder();
 		$params = $this->config;
-		$resolver = new Nette\DI\Resolver($builder);
-		$generator = new Nette\DI\PhpGenerator($builder);
-
 		foreach ($this->dynamicParams as $key) {
-			$params[$key] = array_key_exists($key, $params)
-				? new DynamicParameter($generator->formatPhp('($this->parameters[?] \?\? ?)', $resolver->completeArguments(Nette\DI\Helpers::filterArguments([$key, $params[$key]]))))
-				: new DynamicParameter((new Nette\PhpGenerator\Dumper)->format('$this->parameters[?]', $key));
+			$params[$key] = new DynamicParameter('$this->getParameter(' . var_export($key, return: true) . ')');
 		}
 
-		$builder->parameters = Nette\DI\Helpers::expand($params, $params, true);
-
-		// expand all except 'services'
-		$slice = array_diff_key($this->compilerConfig, ['services' => 1]);
-		$slice = Nette\DI\Helpers::expand($slice, $builder->parameters);
-		$this->compilerConfig = $slice + $this->compilerConfig;
+		$builder->parameters = Helpers::expand($params, $params, recursive: true);
+		$this->compilerConfig = Helpers::expand($this->compilerConfig, $builder->parameters);
 	}
 
 
-	public function afterCompile(Nette\PhpGenerator\ClassType $class)
+	public function afterCompile(Nette\PhpGenerator\ClassType $class): void
 	{
-		$parameters = $this->getContainerBuilder()->parameters;
-		array_walk_recursive($parameters, function (&$val): void {
-			if ($val instanceof Nette\DI\Definitions\Statement || $val instanceof DynamicParameter) {
-				$val = null;
-			}
-		});
+		$builder = $this->getContainerBuilder();
+		$dynamicParams = array_fill_keys($this->dynamicParams, true);
+		foreach ($builder->parameters as $key => $value) {
+			$value = [$value];
+			array_walk_recursive($value, function ($val) use (&$dynamicParams, $key): void {
+				if ($val instanceof DynamicParameter) {
+					$dynamicParams[$key] ??= true;
+				} elseif ($val instanceof Nette\DI\Definitions\Statement) {
+					$dynamicParams[$key] = false;
+				}
+			});
+		}
 
-		$cnstr = $class->getMethod('__construct');
-		$cnstr->addBody('$this->parameters += ?;', [$parameters]);
-		foreach ($this->dynamicValidators as [$param, $expected]) {
-			if ($param instanceof Nette\DI\Definitions\Statement) {
-				continue;
-			}
+		$manipulator = new Nette\PhpGenerator\ClassManipulator($class);
+		$manipulator->inheritMethod('getStaticParameters')
+			->addBody('return ?;', [array_diff_key($builder->parameters, $dynamicParams)]);
 
-			$cnstr->addBody('Nette\Utils\Validators::assert(?, ?, ?);', [$param, $expected, 'dynamic parameter']);
+		if (!$dynamicParams) {
+			return;
+		}
+
+		$resolver = new Nette\DI\Resolver($builder);
+		$generator = new Nette\DI\PhpGenerator($builder);
+		$method = $manipulator->inheritMethod('getDynamicParameter');
+		$method->addBody('return match($key) {');
+		foreach ($dynamicParams as $key => $foo) {
+			$value = Helpers::expand($this->config[$key] ?? null, $builder->parameters);
+			try {
+				$value = $generator->convertArguments($resolver->completeArguments(Helpers::filterArguments([$value])))[0];
+				$method->addBody("\t? => ?,", [$key, $value]);
+			} catch (Nette\DI\ServiceCreationException $e) {
+				$method->addBody("\t? => throw new Nette\\DI\\ServiceCreationException(?),", [$key, $e->getMessage()]);
+			}
+		}
+		$method->addBody("\tdefault => parent::getDynamicParameter(\$key),\n};");
+
+		if ($preload = array_keys($dynamicParams, filter_value: true, strict: true)) {
+			$method = $manipulator->inheritMethod('getParameters');
+			$method->addBody('array_map($this->getParameter(...), ?);', [$preload]);
+			$method->addBody('return parent::getParameters();');
+		}
+
+		foreach ($this->dynamicValidators as [$param, $expected, $path]) {
+			if ($param instanceof DynamicParameter) {
+				$this->initialization->addBody(
+					'Nette\Utils\Validators::assert(?, ?, ?);',
+					[$param, $expected, "dynamic parameter used in '" . implode("\u{a0}›\u{a0}", $path) . "'"],
+				);
+			}
 		}
 	}
 }

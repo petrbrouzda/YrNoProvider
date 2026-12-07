@@ -1,15 +1,14 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\Application\Routers;
 
 use Nette;
+use function is_string, strlen;
 
 
 /**
@@ -19,36 +18,34 @@ use Nette;
 class Route extends Nette\Routing\Route implements Nette\Routing\Router
 {
 	private const
-		PRESENTER_KEY = 'presenter',
-		MODULE_KEY = 'module';
+		PresenterKey = 'presenter',
+		ModuleKey = 'module';
 
-	private const UI_META = [
+	private const UIMeta = [
 		'module' => [
-			self::PATTERN => '[a-z][a-z0-9.-]*',
-			self::FILTER_IN => [self::class, 'path2presenter'],
-			self::FILTER_OUT => [self::class, 'presenter2path'],
+			self::Pattern => '[a-z][a-z0-9.-]*',
+			self::FilterIn => [self::class, 'path2presenter'],
+			self::FilterOut => [self::class, 'presenter2path'],
 		],
 		'presenter' => [
-			self::PATTERN => '[a-z][a-z0-9.-]*',
-			self::FILTER_IN => [self::class, 'path2presenter'],
-			self::FILTER_OUT => [self::class, 'presenter2path'],
+			self::Pattern => '[a-z][a-z0-9.-]*',
+			self::FilterIn => [self::class, 'path2presenter'],
+			self::FilterOut => [self::class, 'presenter2path'],
 		],
 		'action' => [
-			self::PATTERN => '[a-z][a-z0-9-]*',
-			self::FILTER_IN => [self::class, 'path2action'],
-			self::FILTER_OUT => [self::class, 'action2path'],
+			self::Pattern => '[a-z][a-z0-9-]*',
+			self::FilterIn => [self::class, 'path2action'],
+			self::FilterOut => [self::class, 'action2path'],
 		],
 	];
-
-	/** @var int */
-	private $flags;
 
 
 	/**
 	 * @param  string  $mask  e.g. '<presenter>/<action>/<id \d{1,3}>'
-	 * @param  array|string|\Closure  $metadata  default values or metadata or callback for NetteModule\MicroPresenter
+	 * @param  array<string, mixed>|string|\Closure(Nette\Http\IRequest, Nette\Http\IResponse): Nette\Application\Response  $metadata
+	 *         default values or metadata or callback for NetteModule\MicroPresenter
 	 */
-	public function __construct(string $mask, $metadata = [], int $flags = 0)
+	public function __construct(string $mask, array|string|\Closure $metadata = [])
 	{
 		if (is_string($metadata)) {
 			[$presenter, $action] = Nette\Application\Helpers::splitName($metadata);
@@ -56,23 +53,18 @@ class Route extends Nette\Routing\Route implements Nette\Routing\Router
 				throw new Nette\InvalidArgumentException("Second argument must be array or string in format Presenter:action, '$metadata' given.");
 			}
 
-			$metadata = [self::PRESENTER_KEY => $presenter];
+			$metadata = [self::PresenterKey => $presenter];
 			if ($action !== '') {
 				$metadata['action'] = $action;
 			}
 		} elseif ($metadata instanceof \Closure) {
 			$metadata = [
-				self::PRESENTER_KEY => 'Nette:Micro',
+				self::PresenterKey => 'Nette:Micro',
 				'callback' => $metadata,
 			];
 		}
 
-		if ($flags) {
-			trigger_error(__METHOD__ . '() parameter $flags is deprecated, use RouteList::addRoute(..., ..., $flags) instead.', E_USER_DEPRECATED);
-		}
-
-		$this->defaultMeta += self::UI_META;
-		$this->flags = $flags;
+		$this->defaultMeta += self::UIMeta;
 		parent::__construct($mask, $metadata);
 	}
 
@@ -86,18 +78,18 @@ class Route extends Nette\Routing\Route implements Nette\Routing\Router
 
 		if ($params === null) {
 			return null;
-		} elseif (!isset($params[self::PRESENTER_KEY])) {
+		} elseif (!isset($params[self::PresenterKey])) {
 			throw new Nette\InvalidStateException('Missing presenter in route definition.');
-		} elseif (!is_string($params[self::PRESENTER_KEY])) {
+		} elseif (!is_string($params[self::PresenterKey])) {
 			return null;
 		}
 
-		$presenter = $params[self::PRESENTER_KEY] ?? null;
-		if (isset($this->getMetadata()[self::MODULE_KEY], $params[self::MODULE_KEY]) && is_string($presenter)) {
-			$params[self::PRESENTER_KEY] = $params[self::MODULE_KEY] . ':' . $params[self::PRESENTER_KEY];
+		$presenter = $params[self::PresenterKey] ?? null;
+		if (isset($this->getMetadata()[self::ModuleKey], $params[self::ModuleKey]) && is_string($presenter)) {
+			$params[self::PresenterKey] = $params[self::ModuleKey] . ':' . $presenter;
 		}
 
-		unset($params[self::MODULE_KEY]);
+		unset($params[self::ModuleKey]);
 
 		return $params;
 	}
@@ -105,26 +97,23 @@ class Route extends Nette\Routing\Route implements Nette\Routing\Router
 
 	/**
 	 * Constructs absolute URL from array.
+	 * @param  array<string, mixed>  $params
 	 */
 	public function constructUrl(array $params, Nette\Http\UrlScript $refUrl): ?string
 	{
-		if ($this->flags & self::ONE_WAY) {
-			return null;
-		}
-
 		$metadata = $this->getMetadata();
-		if (isset($metadata[self::MODULE_KEY])) { // try split into module and [submodule:]presenter parts
-			$presenter = $params[self::PRESENTER_KEY];
-			$module = $metadata[self::MODULE_KEY];
-			$a = isset($module['fixity'], $module[self::VALUE])
-				&& strncmp($presenter, $module[self::VALUE] . ':', strlen($module[self::VALUE]) + 1) === 0
-				? strlen($module[self::VALUE])
+		if (isset($metadata[self::ModuleKey])) { // try split into module and [submodule:]presenter parts
+			$presenter = $params[self::PresenterKey];
+			$module = $metadata[self::ModuleKey];
+			$a = isset($module['fixity'], $module[self::Value])
+				&& strncmp($presenter, $module[self::Value] . ':', strlen($module[self::Value]) + 1) === 0
+				? strlen($module[self::Value])
 				: strrpos($presenter, ':');
 			if ($a === false) {
-				$params[self::MODULE_KEY] = isset($module[self::VALUE]) ? '' : null;
+				$params[self::ModuleKey] = isset($module[self::Value]) ? '' : null;
 			} else {
-				$params[self::MODULE_KEY] = substr($presenter, 0, $a);
-				$params[self::PRESENTER_KEY] = substr($presenter, $a + 1);
+				$params[self::ModuleKey] = substr($presenter, 0, $a);
+				$params[self::PresenterKey] = substr($presenter, $a + 1);
 			}
 		}
 
@@ -132,26 +121,21 @@ class Route extends Nette\Routing\Route implements Nette\Routing\Router
 	}
 
 
-	/** @internal */
+	/**
+	 * @return array<string, mixed>
+	 * @internal
+	 */
 	public function getConstantParameters(): array
 	{
 		$res = parent::getConstantParameters();
-		if (isset($res[self::MODULE_KEY], $res[self::PRESENTER_KEY])) {
-			$res[self::PRESENTER_KEY] = $res[self::MODULE_KEY] . ':' . $res[self::PRESENTER_KEY];
-		} elseif (isset($this->getMetadata()[self::MODULE_KEY])) {
-			unset($res[self::PRESENTER_KEY]);
+		if (isset($res[self::ModuleKey], $res[self::PresenterKey])) {
+			$res[self::PresenterKey] = $res[self::ModuleKey] . ':' . $res[self::PresenterKey];
+		} elseif (isset($this->getMetadata()[self::ModuleKey])) {
+			unset($res[self::PresenterKey]);
 		}
 
-		unset($res[self::MODULE_KEY]);
+		unset($res[self::ModuleKey]);
 		return $res;
-	}
-
-
-	/** @deprecated */
-	public function getFlags(): int
-	{
-		trigger_error(__METHOD__ . '() is deprecated.', E_USER_DEPRECATED);
-		return $this->flags;
 	}
 
 
@@ -207,6 +191,3 @@ class Route extends Nette\Routing\Route implements Nette\Routing\Router
 		return $s;
 	}
 }
-
-
-interface_exists(Nette\Application\IRouter::class);

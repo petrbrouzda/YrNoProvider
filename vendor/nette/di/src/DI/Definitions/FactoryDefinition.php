@@ -1,34 +1,27 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\DI\Definitions;
 
 use Nette;
-use Nette\DI\Helpers;
-use Nette\DI\ServiceCreationException;
+use Nette\DI\{Definition, Helpers, ServiceCreationException};
 use Nette\PhpGenerator as Php;
-use Nette\Utils\Reflection;
 use Nette\Utils\Type;
+use function count, is_string, sprintf;
 
 
 /**
- * Definition of standard service.
+ * Definition of a factory service backed by a generated implementation of a user-defined interface.
  */
 final class FactoryDefinition extends Definition
 {
-	private const METHOD_CREATE = 'create';
+	private const MethodCreate = 'create';
 
-	/** @var array */
-	public $parameters = [];
-
-	/** @var Definition */
-	private $resultDefinition;
+	private Definition $resultDefinition;
 
 
 	public function __construct()
@@ -37,27 +30,27 @@ final class FactoryDefinition extends Definition
 	}
 
 
-	/** @return static */
-	public function setImplement(string $interface)
+	public function setImplement(string $interface): static
 	{
 		if (!interface_exists($interface)) {
 			throw new Nette\InvalidArgumentException(sprintf(
 				"Service '%s': Interface '%s' not found.",
 				$this->getName(),
-				$interface
+				$interface,
 			));
 		}
 
 		$rc = new \ReflectionClass($interface);
 		$method = $rc->getMethods()[0] ?? null;
-		if (!$method || $method->isStatic() || $method->name !== self::METHOD_CREATE || count($rc->getMethods()) > 1) {
+		if (!$method || $method->isStatic() || $method->name !== self::MethodCreate || count($rc->getMethods()) > 1) {
 			throw new Nette\InvalidArgumentException(sprintf(
 				"Service '%s': Interface %s must have just one non-static method create().",
 				$this->getName(),
-				$interface
+				$interface,
 			));
 		}
 
+		Helpers::ensureClassType(Type::fromReflection($method), "return type of $interface::create()");
 		return parent::setType($interface);
 	}
 
@@ -68,14 +61,13 @@ final class FactoryDefinition extends Definition
 	}
 
 
-	final public function getResultType(): ?string
+	public function getResultType(): ?string
 	{
 		return $this->resultDefinition->getType();
 	}
 
 
-	/** @return static */
-	public function setResultDefinition(Definition $definition)
+	public function setResultDefinition(Definition $definition): static
 	{
 		$this->resultDefinition = $definition;
 		return $this;
@@ -89,105 +81,15 @@ final class FactoryDefinition extends Definition
 	}
 
 
-	/**
-	 * @deprecated use ->getResultDefinition()->setFactory()
-	 * @return static
-	 */
-	public function setFactory($factory, array $args = [])
-	{
-		trigger_error(sprintf('Service %s: %s() is deprecated, use ->getResultDefinition()->setFactory()', $this->getName(), __METHOD__), E_USER_DEPRECATED);
-		$this->resultDefinition->setFactory($factory, $args);
-		return $this;
-	}
-
-
-	/** @deprecated use ->getResultDefinition()->getFactory() */
-	public function getFactory(): ?Statement
-	{
-		trigger_error(sprintf('Service %s: %s() is deprecated, use ->getResultDefinition()->getFactory()', $this->getName(), __METHOD__), E_USER_DEPRECATED);
-		return $this->resultDefinition->getFactory();
-	}
-
-
-	/**
-	 * @deprecated use ->getResultDefinition()->getEntity()
-	 * @return mixed
-	 */
-	public function getEntity()
-	{
-		trigger_error(sprintf('Service %s: %s() is deprecated, use ->getResultDefinition()->getEntity()', $this->getName(), __METHOD__), E_USER_DEPRECATED);
-		return $this->resultDefinition->getEntity();
-	}
-
-
-	/**
-	 * @deprecated use ->getResultDefinition()->setArguments()
-	 * @return static
-	 */
-	public function setArguments(array $args = [])
-	{
-		trigger_error(sprintf('Service %s: %s() is deprecated, use ->getResultDefinition()->setArguments()', $this->getName(), __METHOD__), E_USER_DEPRECATED);
-		$this->resultDefinition->setArguments($args);
-		return $this;
-	}
-
-
-	/**
-	 * @deprecated use ->getResultDefinition()->setSetup()
-	 * @return static
-	 */
-	public function setSetup(array $setup)
-	{
-		trigger_error(sprintf('Service %s: %s() is deprecated, use ->getResultDefinition()->setSetup()', $this->getName(), __METHOD__), E_USER_DEPRECATED);
-		$this->resultDefinition->setSetup($setup);
-		return $this;
-	}
-
-
-	/** @deprecated use ->getResultDefinition()->getSetup() */
-	public function getSetup(): array
-	{
-		trigger_error(sprintf('Service %s: %s() is deprecated, use ->getResultDefinition()->getSetup()', $this->getName(), __METHOD__), E_USER_DEPRECATED);
-		return $this->resultDefinition->getSetup();
-	}
-
-
-	/**
-	 * @deprecated use ->getResultDefinition()->addSetup()
-	 * @return static
-	 */
-	public function addSetup($entity, array $args = [])
-	{
-		trigger_error(sprintf('Service %s: %s() is deprecated, use ->getResultDefinition()->addSetup()', $this->getName(), __METHOD__), E_USER_DEPRECATED);
-		$this->resultDefinition->addSetup($entity, $args);
-		return $this;
-	}
-
-
-	/** @return static */
-	public function setParameters(array $params)
-	{
-		$this->parameters = $params;
-		return $this;
-	}
-
-
-	public function getParameters(): array
-	{
-		return $this->parameters;
-	}
-
-
 	public function resolveType(Nette\DI\Resolver $resolver): void
 	{
-		$interface = $this->getType();
-		if (!$interface) {
+		$implement = $this->getType();
+		if (!$implement) {
 			throw new ServiceCreationException('Type is missing in definition of service.');
 		}
 
-		$method = new \ReflectionMethod($interface, self::METHOD_CREATE);
-		$type = Type::fromReflection($method) ?? Helpers::getReturnTypeAnnotation($method);
-
+		$type = Type::fromReflection(new \ReflectionMethod($implement, self::MethodCreate));
+		assert($type !== null);
 		$resultDef = $this->resultDefinition;
 		try {
 			$resolver->resolveDefinition($resultDef);
@@ -196,15 +98,15 @@ final class FactoryDefinition extends Definition
 				throw $e;
 			}
 
-			$resultDef->setType(Helpers::ensureClassType($type, "return type of $interface::create()"));
+			$resultDef->setType(Helpers::ensureClassType($type, "return type of $implement::" . self::MethodCreate . '()'));
 			$resolver->resolveDefinition($resultDef);
 		}
 
-		if ($type && !$type->allows($resultDef->getType())) {
+		if ($resultDef->getType() && !$type->allows($resultDef->getType())) {
 			throw new ServiceCreationException(sprintf(
 				'Factory for %s cannot create incompatible %s type.',
 				$type,
-				$resultDef->getType()
+				$resultDef->getType(),
 			));
 		}
 	}
@@ -215,18 +117,15 @@ final class FactoryDefinition extends Definition
 		$resultDef = $this->resultDefinition;
 
 		if ($resultDef instanceof ServiceDefinition) {
-			if (!$this->parameters) {
-				$this->completeParameters($resolver);
-			}
-
-			$this->convertArguments($resultDef->getFactory()->arguments);
+			$this->completeParameters($resolver);
+			$this->convertArguments($resultDef->getCreator()->arguments);
 			foreach ($resultDef->getSetup() as $setup) {
 				$this->convertArguments($setup->arguments);
 			}
 
-			if ($resultDef->getEntity() instanceof Reference && !$resultDef->getFactory()->arguments) {
-				$resultDef->setFactory([ // render as $container->createMethod()
-					new Reference(Nette\DI\ContainerBuilder::THIS_CONTAINER),
+			if ($resultDef->getEntity() instanceof Reference && !$resultDef->getCreator()->arguments) {
+				$resultDef->setCreator([ // render as $container->createMethod()
+					new Reference(Nette\DI\ContainerBuilder::ThisContainer),
 					Nette\DI\Container::getMethodName($resultDef->getEntity()->getValue()),
 				]);
 			}
@@ -238,54 +137,55 @@ final class FactoryDefinition extends Definition
 
 	private function completeParameters(Nette\DI\Resolver $resolver): void
 	{
+		assert($this->resultDefinition instanceof ServiceDefinition);
 		$interface = $this->getType();
-		$method = new \ReflectionMethod($interface, self::METHOD_CREATE);
+		assert($interface !== null);
+		$method = new \ReflectionMethod($interface, self::MethodCreate);
 
 		$ctorParams = [];
-		if (
-			($class = $resolver->resolveEntityType($this->resultDefinition->getFactory()))
-			&& ($ctor = (new \ReflectionClass($class))->getConstructor())
-		) {
+		$class = $resolver->resolveEntityType($this->resultDefinition->getCreator());
+		if ($class !== null && class_exists($class) && ($ctor = (new \ReflectionClass($class))->getConstructor())) {
 			foreach ($ctor->getParameters() as $param) {
 				$ctorParams[$param->name] = $param;
 			}
 		}
 
 		foreach ($method->getParameters() as $param) {
-			$methodType = Type::fromReflection($param);
 			if (isset($ctorParams[$param->name])) {
 				$ctorParam = $ctorParams[$param->name];
 				$ctorType = Type::fromReflection($ctorParam);
-				if ($ctorType && !$ctorType->allows((string) $methodType)) {
+				if ($ctorType && !$ctorType->allows((string) Type::fromReflection($param))) {
 					throw new ServiceCreationException(sprintf(
 						"Type of \$%s in %s::create() doesn't match type in %s constructor.",
 						$param->name,
 						$interface,
-						$class
+						$class,
 					));
 				}
 
-				$this->resultDefinition->getFactory()->arguments[$ctorParam->getPosition()] = new Php\Literal('$' . $ctorParam->name);
+				$this->resultDefinition->getCreator()->arguments[$ctorParam->getPosition()] = new Php\Literal('$' . $ctorParam->name);
 
 			} elseif (!$this->resultDefinition->getSetup()) {
-				$hint = Nette\Utils\Helpers::getSuggestion(array_keys($ctorParams), $param->name);
+				// [param1, param2] => '$param1, $param2'
+				$stringifyParams = fn(array $params): string => implode(
+					', ',
+					array_map(fn(string $param) => '$' . $param, $params),
+				);
+				$ctorParamsKeys = array_keys($ctorParams);
+				$hint = Nette\Utils\Helpers::getSuggestion($ctorParamsKeys, $param->name);
 				throw new ServiceCreationException(sprintf(
-					'Unused parameter $%s when implementing method %s::create()',
-					$param->name,
-					$interface
-				) . ($hint ? ", did you mean \${$hint}?" : '.'));
-			}
-
-			$paramDef = $methodType . ' ' . $param->name;
-			if ($param->isDefaultValueAvailable()) {
-				$this->parameters[$paramDef] = Reflection::getParameterDefaultValue($param);
-			} else {
-				$this->parameters[] = $paramDef;
+					'Cannot implement %s::create(): factory method parameters (%s) are not matching %s::__construct() parameters (%s).',
+					$interface,
+					$stringifyParams(array_map(fn(\ReflectionParameter $param) => $param->name, $method->getParameters())),
+					$class,
+					$stringifyParams($ctorParamsKeys),
+				) . ($hint ? " Did you mean to use '\${$hint}' in factory method?" : ''));
 			}
 		}
 	}
 
 
+	/** @param  array<mixed>  $args */
 	public function convertArguments(array &$args): void
 	{
 		foreach ($args as &$v) {
@@ -298,27 +198,27 @@ final class FactoryDefinition extends Definition
 
 	public function generateMethod(Php\Method $method, Nette\DI\PhpGenerator $generator): void
 	{
-		$class = (new Php\ClassType)
-			->addImplement($this->getType());
+		$implement = $this->getType();
+		assert($implement !== null);
 
-		$class->addProperty('container')
-			->setPrivate();
+		$class = (new Php\ClassType)
+			->addImplement($implement);
 
 		$class->addMethod('__construct')
-			->addBody('$this->container = $container;')
-			->addParameter('container')
-			->setType($generator->getClassName());
+			->addPromotedParameter('container')
+				->setPrivate()
+				->setType($generator->getClassName());
 
-		$methodCreate = $class->addMethod(self::METHOD_CREATE);
+		$methodCreate = $class->addMethod(self::MethodCreate);
 		$this->resultDefinition->generateMethod($methodCreate, $generator);
 		$body = $methodCreate->getBody();
 		$body = str_replace('$this', '$this->container', $body);
 		$body = str_replace('$this->container->container', '$this->container', $body);
 
-		$rm = new \ReflectionMethod($this->getType(), self::METHOD_CREATE);
+		$rm = new \ReflectionMethod($implement, self::MethodCreate);
 		$methodCreate
-			->setParameters($generator->convertParameters($this->parameters))
-			->setReturnType((string) (Type::fromReflection($rm) ?? $this->getResultType()))
+			->setParameters(array_map((new Php\Factory)->fromParameterReflection(...), $rm->getParameters()))
+			->setReturnType((string) Type::fromReflection($rm))
 			->setBody($body);
 
 		$method->setBody('return new class ($this) ' . $class . ';');

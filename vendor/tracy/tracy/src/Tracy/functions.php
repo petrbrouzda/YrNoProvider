@@ -1,20 +1,21 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Tracy (https://tracy.nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 if (!function_exists('dump')) {
 	/**
 	 * Tracy\Debugger::dump() shortcut.
 	 * @tracySkipLocation
+	 * @template T
+	 * @param  T  $var
+	 * @return T
 	 */
-	function dump($var)
+	function dump(mixed $var): mixed
 	{
-		array_map([Tracy\Debugger::class, 'dump'], func_get_args());
+		array_map(Tracy\Debugger::dump(...), func_get_args());
 		return $var;
 	}
 }
@@ -24,9 +25,9 @@ if (!function_exists('dumpe')) {
 	 * Tracy\Debugger::dump() & exit shortcut.
 	 * @tracySkipLocation
 	 */
-	function dumpe($var): void
+	function dumpe(mixed $var): void
 	{
-		array_map([Tracy\Debugger::class, 'dump'], func_get_args());
+		array_map(Tracy\Debugger::dump(...), func_get_args());
 		if (!Tracy\Debugger::$productionMode) {
 			exit;
 		}
@@ -37,8 +38,11 @@ if (!function_exists('bdump')) {
 	/**
 	 * Tracy\Debugger::barDump() shortcut.
 	 * @tracySkipLocation
+	 * @template T
+	 * @param  T  $var
+	 * @return T
 	 */
-	function bdump($var)
+	function bdump(mixed $var): mixed
 	{
 		Tracy\Debugger::barDump(...func_get_args());
 		return $var;

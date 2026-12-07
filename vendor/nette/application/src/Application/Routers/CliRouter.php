@@ -1,33 +1,28 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\Application\Routers;
 
 use Nette;
+use function is_array;
 
 
 /**
  * The unidirectional router for CLI. (experimental)
  */
-final class CliRouter implements Nette\Routing\Router
+final readonly class CliRouter implements Nette\Routing\Router
 {
-	use Nette\SmartObject;
-
-	private const PRESENTER_KEY = 'action';
-
-	/** @var array */
-	private $defaults;
+	private const PresenterKey = 'action';
 
 
-	public function __construct(array $defaults = [])
-	{
-		$this->defaults = $defaults;
+	public function __construct(
+		/** @var array<string, mixed> */
+		private array $defaults = [],
+	) {
 	}
 
 
@@ -40,7 +35,7 @@ final class CliRouter implements Nette\Routing\Router
 			return null;
 		}
 
-		$names = [self::PRESENTER_KEY];
+		$names = [self::PresenterKey];
 		$params = $this->defaults;
 		$args = $_SERVER['argv'];
 		array_shift($args);
@@ -76,13 +71,13 @@ final class CliRouter implements Nette\Routing\Router
 			}
 		}
 
-		if (!isset($params[self::PRESENTER_KEY])) {
+		if (!isset($params[self::PresenterKey])) {
 			throw new Nette\InvalidStateException('Missing presenter & action in route definition.');
 		}
 
-		[$module, $presenter] = Nette\Application\Helpers::splitName($params[self::PRESENTER_KEY]);
+		[$module, $presenter] = Nette\Application\Helpers::splitName($params[self::PresenterKey]);
 		if ($module !== '') {
-			$params[self::PRESENTER_KEY] = $presenter;
+			$params[self::PresenterKey] = $presenter;
 			$presenter = $module;
 		}
 
@@ -103,6 +98,7 @@ final class CliRouter implements Nette\Routing\Router
 
 	/**
 	 * Returns default values.
+	 * @return array<string, mixed>
 	 */
 	public function getDefaults(): array
 	{
