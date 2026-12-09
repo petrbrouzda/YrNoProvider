@@ -60,7 +60,7 @@ class DownloaderAlojz
         
         $this->expiresSec = 7200;
 
-        foreach( $http_response_header as $hdr ) {
+        foreach(  http_get_last_response_headers() as $hdr ) {
             Logger::log( 'app', Logger::DEBUG ,  "  > $hdr" ); 
             if( Strings::startsWith( $hdr, 'Expires:' ) ) {
                 $time = strtotime( Strings::substring( $hdr, 9 ) );
